@@ -2,9 +2,52 @@ local AIO = AIO or require("AIO")
 
 local talentHandler = AIO.AddHandlers("TALENT_SERVER", {})
 
-function talentHandler.talentualActivate(player, spellId, name,spec, class)--, itemType)
+-- Never trust what the client sends: anyone can call these handlers from chat with any
+-- arguments. Name and class always come from the Player object, and numbers are checked
+-- before they reach SQL or LearnSpell/RemoveSpell.
+local CLASS_NAMES = {
+    [1] = "WARRIOR", [2] = "PALADIN", [3] = "HUNTER", [4] = "ROGUE", [5] = "PRIEST",
+    [6] = "DEATHKNIGHT", [7] = "SHAMAN", [8] = "MAGE", [9] = "WARLOCK", [11] = "DRUID",
+}
+
+local function isId(value)
+    return type(value) == "number" and value > 0 and value < 2147483647 and value % 1 == 0
+end
+
+-- True if one aa_talents row of this class contains every spell passed in.
+local function isClassTalent(class, ...)
+    local conditions = {}
+    for i = 1, select("#", ...) do
+        local spellId = select(i, ...)
+        if not isId(spellId) then return false end
+        conditions[i] = string.format("%d IN (SpellRank1, SpellRank2, SpellRank3, SpellRank4, SpellRank5)", spellId)
+    end
+    return CharDBQuery("SELECT 1 FROM aa_talents WHERE Class = '"..class.."' AND "..table.concat(conditions, " AND ").." LIMIT 1") ~= nil
+end
+
+-- Specialization id -> SpecSpell for a class.
+local function getSpecSpells(class)
+    local specs = {}
+    local query = CharDBQuery("SELECT Id, SpecSpell FROM aaa_custom_spell_tab WHERE Class = '"..class.."'")
+    if query then
+        repeat
+            specs[query:GetInt32(0)] = query:GetInt32(1)
+        until not query:NextRow()
+    end
+    return specs
+end
+
+local function isSpec(class, spec)
+    return isId(spec) and getSpecSpells(class)[spec] ~= nil
+end
+
+function talentHandler.talentualActivate(player, spellId, _, spec)--, itemType)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+        return false
+    end
+    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
+    if not isSpec(class, spec) or not isClassTalent(class, spellId) then
         return false
     end
     if player:HasSpell(spellId) then
@@ -16,9 +59,13 @@ function talentHandler.talentualActivate(player, spellId, name,spec, class)--, i
     player:SaveToDB()
 end
 
-function talentHandler.talentualDeactivate(player, spellId, name,spec, class)--, itemType)
+function talentHandler.talentualDeactivate(player, spellId, _, spec)--, itemType)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+        return false
+    end
+    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
+    if not isSpec(class, spec) or not isClassTalent(class, spellId) then
         return false
     end
     player:RemoveSpell(spellId)
@@ -32,9 +79,14 @@ end
 -- just because newSpellId happens to already be known (e.g. a baseline class ability
 -- reused as one of the choice options) - that guard was silently dropping the backup
 -- row for choice talents, so they never got re-taught after switching specs and back.
-function talentHandler.talentualSwapChoice(player, newSpellId, oldSpellId, name, spec, class)
+function talentHandler.talentualSwapChoice(player, newSpellId, oldSpellId, _, spec)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+        return false
+    end
+    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
+    -- Both options must belong to the same talent, and the old one must really be known.
+    if not isSpec(class, spec) or not isClassTalent(class, newSpellId, oldSpellId) or not player:HasSpell(oldSpellId) then
         return false
     end
     if not player:HasSpell(newSpellId) then
@@ -46,9 +98,13 @@ function talentHandler.talentualSwapChoice(player, newSpellId, oldSpellId, name,
     player:SaveToDB()
 end
 
-function talentHandler.unLearnAllTalentuals(player, spellId, name, spec, class)--, itemType)
+function talentHandler.unLearnAllTalentuals(player, spellId, _, spec)--, itemType)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+        return false
+    end
+    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
+    if not isSpec(class, spec) or not isClassTalent(class, spellId) then
         return false
     end
     player:RemoveSpell(spellId)
@@ -56,9 +112,7 @@ function talentHandler.unLearnAllTalentuals(player, spellId, name, spec, class)-
     -- aaa_custom_specs_backup row in place, so a "reset all talents" followed by
     -- switching specs away and back would silently re-teach the talents the reset
     -- was supposed to have cleared.
-    if name and spec and class then
-        CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
-    end
+    CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
     player:SaveToDB()
 end
 
@@ -116,7 +170,8 @@ function Tabs.LoadCache()
 end
 
 --funzione utilizzata per querare italenti di una classe e poi trasferirli alla parte client
-function talentHandler.LoadTalents(player, characterClass)
+function talentHandler.LoadTalents(player)
+	local characterClass = CLASS_NAMES[player:GetClass()]
 	local	queryspells = CharDBQuery("SELECT * FROM aa_vista_talent_slots WHERE Class = '"..characterClass.."';" )
 	if queryspells then
 		--ripeto la funzione fino a che non ho finito le righe
@@ -167,7 +222,8 @@ AIO.Handle(player, "TALENT_CLIENT", "InitializeTalents",Talents,position)
 end
 
 
-function talentHandler.LoadTabs(player, characterClass)
+function talentHandler.LoadTabs(player)
+	local characterClass = CLASS_NAMES[player:GetClass()]
 	local querytabs = CharDBQuery("SELECT * FROM aaa_custom_spell_tab WHERE Class = '"..characterClass.."';" )
 	if querytabs then
 		local tabs = {}
@@ -251,49 +307,49 @@ function talentHandler.LoadAllTalents(player)
 	end
 end
 
-function talentHandler.ChangeSpecialization(player, class, ActiveSpec, SpectToactivate, SpellSpecOld, SpellSpecNew, playerName)
+function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change specialization while in combat !")
         return false
     end
-	local spell = {}
-	-- Explicit column list (rather than SELECT *) so GetString/GetInt32 indices below are
-	-- guaranteed to line up with Player/Class/Specialization/SpellKnown regardless of the
-	-- table's actual physical column order.
-	local queryspells = CharDBQuery("SELECT Player, Class, Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '"..playerName.."';")
+    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
+    local specSpells = getSpecSpells(class)
+    if not isId(SpectToactivate) or not specSpells[SpectToactivate] then
+        return false
+    end
 
-	if queryspells then
-		repeat
-			spell = {id = queryspells:GetInt32(3), playername = queryspells:GetString(0), class = queryspells:GetString(1), spec = queryspells:GetInt32(2)}
-			if spell.class == class and spell.spec == ActiveSpec then
+    -- The current specialization is whichever spec spell the character really has.
+    local oldSpecs = {}
+    for spec, spellId in pairs(specSpells) do
+        if player:HasSpell(spellId) then oldSpecs[spec] = true end
+    end
+    -- With no active specialization the client has always treated it as the first one.
+    if next(oldSpecs) == nil then oldSpecs[1] = true end
 
-				player:RemoveSpell(spell.id)
-			end
-		until not queryspells:NextRow() 
-	end
-	player:RemoveSpell(SpellSpecOld)
-	queryspells = CharDBQuery("SELECT Player, Class, Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '"..playerName.."';")
-	if queryspells then
-		repeat
-			spell = {
-			id = queryspells:GetInt32(3), 
-			playername = queryspells:GetString(0), 
-			class = queryspells:GetString(1), 
-			spec = queryspells:GetInt32(2)
-			}
-			if spell.class == class and spell.spec == SpectToactivate then
+    local saved = {}
+    local query = CharDBQuery("SELECT Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."'")
+    if query then
+        repeat
+            table.insert(saved, { spec = query:GetInt32(0), id = query:GetInt32(1) })
+        until not query:NextRow()
+    end
 
-				player:LearnSpell(spell.id)
-			end
-		until not queryspells:NextRow() 
-	end	
-	player:LearnSpell(SpellSpecNew)
+    for _, spell in ipairs(saved) do
+        if oldSpecs[spell.spec] then player:RemoveSpell(spell.id) end
+    end
+    for spec in pairs(oldSpecs) do
+        if specSpells[spec] then player:RemoveSpell(specSpells[spec]) end
+    end
+    for _, spell in ipairs(saved) do
+        if spell.spec == SpectToactivate then player:LearnSpell(spell.id) end
+    end
+    player:LearnSpell(specSpells[SpectToactivate])
 
 --Aggiunta la richiesta di reimparare le spell di specializzazione	
 --	SKILL.AutoLearn(player, (player:GetLevel()-1))
-	
-	player:SaveToDB()	
-	player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")	
+
+    player:SaveToDB()
+    player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")
 end
 
 local function showWindowPls(event, player, command)
@@ -303,7 +359,8 @@ local function showWindowPls(event, player, command)
     end
 end
 
-function talentHandler.SpecializationQuery(player, characterClass, name)
+function talentHandler.SpecializationQuery(player)
+	local name = player:GetName()
 --player:SendBroadcastMessage("sono qui dentro")
 	local	queryspells = CharDBQuery("SELECT Player, Class, Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '" ..name.."';" )
 	if queryspells then

@@ -1938,8 +1938,12 @@ function initialization2()
 				end
 			elseif  self.active == false and learnable == false then
 				if not suppressAutoForget and (buttontype == "rank" or buttontype == "choice") then
-					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
-					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+					if id2 > 0 and IsSpellKnown(id2) then
+						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+					end
+					if id > 0 and IsSpellKnown(id) then
+						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+					end
 					if id3 > 0 and IsSpellKnown(id3) then
 						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)
 					end
