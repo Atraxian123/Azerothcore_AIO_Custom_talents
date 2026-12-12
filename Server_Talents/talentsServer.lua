@@ -41,13 +41,195 @@ local function isSpec(class, spec)
     return isId(spec) and getSpecSpells(class)[spec] ~= nil
 end
 
+local function getActiveSpec(player, class)
+    for spec, spellId in pairs(getSpecSpells(class)) do
+        if player:HasSpell(spellId) then return spec end
+    end
+    return nil
+end
+
+-- Talent trees and point rules (server side) --------------------------------------------
+-- Same rules as the client. Affinity talents share the specialization points. Affinity
+-- gates count affinity points only; specialization gates count spec AND affinity points.
+
+local function readSlots(sql)
+    local slots = {}
+    local q = CharDBQuery(sql)
+    if not q then return slots end
+    repeat
+        local s = {
+            class = q:GetString(0), spec = q:GetInt32(1), TalentType = q:GetString(7), TT = q:GetString(8),
+            row = q:GetInt32(9), column = q:GetInt32(10),
+            MinReqTal = q:GetInt32(29), MinReqLvl = q:GetInt32(30), MinReqSpe = q:GetInt32(31),
+        }
+        for i = 1, 5 do s[i == 1 and "id" or ("id"..i)] = q:GetInt32(1 + i) end
+        for i = 1, 9 do
+            s["RSp"..i] = q:GetInt32(10 + i)
+            s["Arrow"..i] = q:GetString(19 + i)
+        end
+        if s.TT == "affinity" then s.slotId = q:GetInt32(32) end
+        table.insert(slots, s)
+    until not q:NextRow()
+    return slots
+end
+
+local function specTree(class, spec)
+    return readSlots(string.format("SELECT * FROM aa_vista_talent_slots WHERE Class = '%s' AND Specialization = %d", class, spec))
+end
+
+local function affinityTree(class, spec, affinityId)
+    if not affinityId then return {} end
+    return readSlots(string.format("SELECT * FROM aa_vista_affinity_slots_by_spec WHERE Class = '%s' AND SpecID = %d AND AffinityID = %d", class, spec, affinityId))
+end
+
+local function activeAffinity(player, class)
+    local query = CharDBQuery("SELECT ID, AffinitySpell FROM aa_affinity WHERE Class = '"..class.."'")
+    if query then
+        repeat
+            if player:HasSpell(query:GetInt32(1)) then return query:GetInt32(0) end
+        until not query:NextRow()
+    end
+    return nil
+end
+
+local function slotSpells(s)
+    return { s.id, s.id2, s.id3, s.id4, s.id5 }
+end
+
+-- Points a slot holds. "extra" is a spell to count as if it were already known.
+local function slotCost(player, s, extra)
+    local cost = 0
+    for i, spellId in ipairs(slotSpells(s)) do
+        if spellId > 0 and (spellId == extra or player:HasSpell(spellId)) then
+            if s.TalentType ~= "rank" then return 1 end
+            cost = i
+        end
+    end
+    return cost
+end
+
+local function spentPoints(player, tree, treeType, belowGate)
+    local total = 0
+    for _, s in ipairs(tree) do
+        if s.TT == treeType and (not belowGate or s.MinReqTal < belowGate) then
+            total = total + slotCost(player, s)
+        end
+    end
+    return total
+end
+
+local function pointPool(level, treeType)
+    if treeType == "class" then
+        if level < 10 then return 0 end
+        return level >= 69 and 30 or 1 + math.floor((level - 9) / 2)
+    end
+    if level < 11 then return 0 end
+    return level >= 69 and 30 or math.floor((level - 9) / 2)
+end
+
+local function talentSpells()
+    local talents = {}
+    local q = CharDBQuery("SELECT ID, SpellRank1, SpellRank2, SpellRank3, SpellRank4, SpellRank5 FROM aa_talents")
+    if q then
+        repeat
+            talents[q:GetInt32(0)] = { q:GetInt32(1), q:GetInt32(2), q:GetInt32(3), q:GetInt32(4), q:GetInt32(5) }
+        until not q:NextRow()
+    end
+    return talents
+end
+
+-- Level, row gate and prerequisites. "bonus" is added to the points that count for the gate.
+local function requirementsMet(player, s, tree, bonus, talents)
+    if player:GetLevel() < s.MinReqLvl then return false end
+    if spentPoints(player, tree, s.TT, s.MinReqTal) + bonus < s.MinReqTal then return false end
+    local required, known = 0, 0
+    for i = 1, 9 do
+        local talentId = s["RSp"..i]
+        if talentId > 0 then
+            required = required + 1
+            for _, spellId in ipairs(talents[talentId] or {}) do
+                if spellId > 0 and player:HasSpell(spellId) then
+                    known = known + 1
+                    break
+                end
+            end
+        end
+    end
+    return required == 0 or known >= s.MinReqSpe
+end
+
+-- May the character learn this class/specialization tree spell right now?
+local function canLearnTreeSpell(player, class, spec, spellId)
+    if not isId(spellId) then return false end
+    local tree = specTree(class, spec)
+    local affinity = affinityTree(class, spec, activeAffinity(player, class))
+    local affinityPoints = spentPoints(player, affinity, "affinity")
+    local talents = talentSpells()
+    for _, s in ipairs(tree) do
+        local inSlot = false
+        for _, id in ipairs(slotSpells(s)) do
+            if id == spellId then inSlot = true end
+        end
+        if inSlot then
+            local before, after = slotCost(player, s), slotCost(player, s, spellId)
+            if s.TalentType == "choice" and before > 0 then
+                -- the other option is only reachable through talentualSwapChoice
+            elseif before > 0 and after <= before then
+                return true -- going down a rank, or a further spell of the same talent
+            elseif requirementsMet(player, s, tree, s.TT == "spec" and affinityPoints or 0, talents) then
+                if s.TT == "BS" then return true end
+                local spent = spentPoints(player, tree, s.TT)
+                if s.TT == "spec" then spent = spent + affinityPoints end
+                if spent + after - before <= pointPool(player:GetLevel(), s.TT) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function saveSpell(player, class, spec, spellId, affinityId)
+    CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown, AffinityID) VALUES ('"..player:GetName().."','"..class..string.format("',%d,%d,%d)", spec, spellId, affinityId))
+end
+
+local function removeSpell(player, class, spec, spellId)
+    player:RemoveSpell(spellId)
+    CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..player:GetName().."' AND Class = '"..class..string.format("' AND Specialization = %d AND SpellKnown = %d", spec, spellId))
+end
+
+-- Unlearns affinity and specialization talents that no longer meet their requirements.
+local function pruneTrees(player, class, spec)
+    local affinity = affinityTree(class, spec, activeAffinity(player, class))
+    local tree = specTree(class, spec)
+    local talents = talentSpells()
+    local byGate = function(a, b) return a.MinReqTal < b.MinReqTal end
+    table.sort(affinity, byGate)
+    table.sort(tree, byGate)
+
+    local changed = true
+    local function prune(list, treeType, bonus)
+        for _, s in ipairs(list) do
+            if s.TT == treeType and slotCost(player, s) > 0 and not requirementsMet(player, s, list, bonus, talents) then
+                for _, spellId in ipairs(slotSpells(s)) do
+                    if spellId > 0 and player:HasSpell(spellId) then removeSpell(player, class, spec, spellId) end
+                end
+                changed = true
+            end
+        end
+    end
+    while changed do
+        changed = false
+        prune(affinity, "affinity", 0)
+        prune(tree, "spec", spentPoints(player, affinity, "affinity"))
+    end
+end
+
 function talentHandler.talentualActivate(player, spellId, _, spec)--, itemType)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
         return false
     end
     local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
-    if not isSpec(class, spec) or not isClassTalent(class, spellId) then
+    if not isSpec(class, spec) or not canLearnTreeSpell(player, class, spec, spellId) then
         return false
     end
     if player:HasSpell(spellId) then
@@ -70,6 +252,7 @@ function talentHandler.talentualDeactivate(player, spellId, _, spec)--, itemType
     end
     player:RemoveSpell(spellId)
 	local	queryspells = CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.. "' AND Class = '"..class.. "' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
+	pruneTrees(player, class, spec)
 	player:SaveToDB()
 end
 
@@ -113,6 +296,7 @@ function talentHandler.unLearnAllTalentuals(player, spellId, _, spec)--, itemTyp
     -- switching specs away and back would silently re-teach the talents the reset
     -- was supposed to have cleared.
     CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
+    pruneTrees(player, class, spec)
     player:SaveToDB()
 end
 
@@ -224,7 +408,7 @@ end
 
 function talentHandler.LoadTabs(player)
 	local characterClass = CLASS_NAMES[player:GetClass()]
-	local querytabs = CharDBQuery("SELECT * FROM aaa_custom_spell_tab WHERE Class = '"..characterClass.."';" )
+	local querytabs = CharDBQuery("SELECT * FROM aaa_custom_spell_tab WHERE Class = '"..characterClass.."' ORDER BY Id;" )
 	if querytabs then
 		local tabs = {}
 		repeat
@@ -350,6 +534,179 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
 
     player:SaveToDB()
     player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")
+end
+
+-- Affinities ---------------------------------------------------------------------------
+-- An affinity is a marker spell, saved per specialization in aaa_custom_specs_backup with
+-- AffinityID > 0, so ChangeSpecialization removes and restores it like any other talent.
+
+local function getAffinities(class)
+    local list = {}
+    local query = CharDBQuery("SELECT ID, Name, AffinitySpell, Icon, Background, Description, MinimumLevel FROM aa_affinity WHERE Class = '"..class.."' ORDER BY SortOrder, ID")
+    if query then
+        repeat
+            table.insert(list, {
+                id = query:GetUInt32(0),
+                name = query:GetString(1),
+                spell = query:GetUInt32(2),
+                icon = query:GetString(3),
+                background = query:GetString(4),
+                description = query:GetString(5),
+                minLevel = query:GetUInt32(6),
+            })
+        until not query:NextRow()
+    end
+    return list
+end
+
+-- Removes the affinity marker and every affinity talent saved for this specialization.
+local function forgetAffinity(player, class, spec)
+    local refunded = spentPoints(player, affinityTree(class, spec, activeAffinity(player, class)), "affinity")
+    local where = " WHERE Player = '"..player:GetName().."' AND Class = '"..class..string.format("' AND Specialization = %d AND AffinityID > 0", spec)
+    local query = CharDBQuery("SELECT SpellKnown FROM aaa_custom_specs_backup"..where)
+    if query then
+        repeat
+            player:RemoveSpell(query:GetUInt32(0))
+        until not query:NextRow()
+        CharDBQuery("DELETE FROM aaa_custom_specs_backup"..where)
+    end
+    -- Also catch a marker learned outside this system (for example with a GM command).
+    for _, affinity in ipairs(getAffinities(class)) do
+        if player:HasSpell(affinity.spell) then player:RemoveSpell(affinity.spell) end
+    end
+    -- Refunded points can leave specialization talents below their row gate.
+    if refunded > 0 then pruneTrees(player, class, spec) end
+end
+
+function talentHandler.LoadAffinities(player)
+    AIO.Handle(player, "TALENT_CLIENT", "InitializeAffinities", getAffinities(CLASS_NAMES[player:GetClass()]))
+end
+
+function talentHandler.ChooseAffinity(player, affinityId)
+    if player:IsInCombat() then
+        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat !")
+        return false
+    end
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    if not spec or not isId(affinityId) then return false end
+
+    local chosen
+    for _, affinity in ipairs(getAffinities(class)) do
+        if affinity.id == affinityId then chosen = affinity end
+    end
+    if not chosen or player:GetLevel() < chosen.minLevel or player:HasSpell(chosen.spell) then
+        return false
+    end
+
+    forgetAffinity(player, class, spec)
+    player:LearnSpell(chosen.spell)
+    if player:HasSpell(chosen.spell) then
+        CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown, AffinityID) VALUES ('"..player:GetName().."','"..class..string.format("',%d,%d,%d)", spec, chosen.spell, chosen.id))
+    else
+        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000That affinity spell is missing on the server.")
+    end
+    player:SaveToDB()
+end
+
+function talentHandler.ForgetAffinity(player)
+    if player:IsInCombat() then
+        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat !")
+        return false
+    end
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    if not spec then return false end
+    forgetAffinity(player, class, spec)
+    player:SaveToDB()
+end
+
+function talentHandler.LoadAffinityTree(player, affinityId)
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    if not spec or not isId(affinityId) then return false end
+    AIO.Handle(player, "TALENT_CLIENT", "InitializeAffinityTree", affinityId, spec, affinityTree(class, spec, affinityId))
+end
+
+-- Common checks for spending in the active affinity tree.
+local function affinityRequest(player, slotId)
+    if player:IsInCombat() then
+        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change talents while in combat !")
+        return nil
+    end
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    local affinityId = spec and activeAffinity(player, class)
+    if not affinityId or not isId(slotId) then return nil end
+    local tree = affinityTree(class, spec, affinityId)
+    for _, s in ipairs(tree) do
+        if s.slotId == slotId then return class, spec, affinityId, tree, s end
+    end
+    return nil
+end
+
+-- choiceSpell is only used by "choice" talents: the option the player wants.
+function talentHandler.LearnAffinityTalent(player, slotId, choiceSpell)
+    local class, spec, affinityId, tree, s = affinityRequest(player, slotId)
+    if not class then return false end
+    local before = slotCost(player, s)
+    local learn, remove, costs = {}, {}, before == 0
+
+    if s.TalentType == "rank" then
+        costs = true
+        local nextSpell = slotSpells(s)[before + 1]
+        if not nextSpell or nextSpell == 0 then return false end
+        learn = { nextSpell }
+        if before > 0 then remove = { slotSpells(s)[before] } end
+    elseif s.TalentType == "choice" then
+        if (choiceSpell ~= s.id and choiceSpell ~= s.id2) or player:HasSpell(choiceSpell) then return false end
+        learn = { choiceSpell }
+        local other = choiceSpell == s.id and s.id2 or s.id
+        if player:HasSpell(other) then remove = { other } end
+    else
+        if before > 0 then return false end
+        for _, spellId in ipairs(slotSpells(s)) do
+            if spellId > 0 then table.insert(learn, spellId) end
+        end
+    end
+
+    if costs then
+        local spent = spentPoints(player, tree, "affinity") + spentPoints(player, specTree(class, spec), "spec")
+        if spent + 1 > pointPool(player:GetLevel(), "affinity") or not requirementsMet(player, s, tree, 0, talentSpells()) then
+            return false
+        end
+    end
+
+    for _, spellId in ipairs(learn) do
+        player:LearnSpell(spellId)
+        if not player:HasSpell(spellId) then
+            player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000That talent spell is missing on the server.")
+            return false
+        end
+        saveSpell(player, class, spec, spellId, affinityId)
+    end
+    for _, spellId in ipairs(remove) do removeSpell(player, class, spec, spellId) end
+    player:SaveToDB()
+end
+
+function talentHandler.UnlearnAffinityTalent(player, slotId)
+    local class, spec, affinityId, _, s = affinityRequest(player, slotId)
+    if not class then return false end
+    local rank = slotCost(player, s)
+    if rank == 0 then return false end
+
+    if s.TalentType == "rank" and rank > 1 then
+        local previous = slotSpells(s)[rank - 1]
+        player:LearnSpell(previous)
+        saveSpell(player, class, spec, previous, affinityId)
+        removeSpell(player, class, spec, slotSpells(s)[rank])
+    else
+        for _, spellId in ipairs(slotSpells(s)) do
+            if spellId > 0 and player:HasSpell(spellId) then removeSpell(player, class, spec, spellId) end
+        end
+    end
+    pruneTrees(player, class, spec)
+    player:SaveToDB()
 end
 
 local function showWindowPls(event, player, command)

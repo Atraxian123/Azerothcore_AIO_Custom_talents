@@ -1,0 +1,204 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index da210d9..9f96e62 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -89,34 +89,17 @@ local ActiveSpec = 0
+ 
+ local TalentMinLevel = 10
+ 
+-local SpecSpells = {
+-					["WARRIOR"] = {},
+-					["PALADIN"] = {},
+-					["HUNTER"] = {},
+-					["ROGUE"] = {},
+-					["PRIEST"] = {},
+-					["DEATHKNIGHT"] = {},
+-					["SHAMAN"] = {},
+-					["MAGE"] = {90023, 90024, 90025},
+-					["WARLOCK"] = {},
+-					["DRUID"] = {}--, 91107, 10}
+-					}
+-
+-local function GetActiveSpec(class)
+-local activespec = 0
+-
+-	for j, riga in ipairs(SpecSpells[class]) do		--vado a mettere un ciclo che controlla tutte le righe della tabella dei talenti per vedere quale spell talento è stata imparata
+-		if IsSpellKnown(riga) then							--aggiunto controllo per vedere se il tipo di talent tree è lo steso del talento da verificare
+---			print(tostring(riga))	
+-			activespec = j
+-		end
++-- Specialization tabs sent by the server (aaa_custom_spell_tab); filled once they arrive.
++local specTabs = {}
++
++-- Id of the specialization whose SpecSpell the character knows, or 0.
++local function GetActiveSpec()
++	for _, tab in ipairs(specTabs) do
++		if IsSpellKnown(tab.SpecSpell) then return tab.id end
+ 	end
+---print(tostring(activespec))	
+-	return activespec
++	return 0
+ end
+ 
+-ActiveSpec = GetActiveSpec(playerClassName)
+-
+ --tipidi talento
+ --passive
+ --spell
+@@ -160,64 +143,6 @@ local playerclassnames = {
+ 							[11] = "Druid",
+ 						}
+ 
+--- local per i nomi delle varie specializzazioni
+-local SpecializationName = {
+-							[1] = {
+-									[1] = "Arms",
+-									[2] = "Fury",
+-									[3] = "Protection"
+-									},
+-							[2] = {--paladin
+-									[1] = "Holy",
+-									[2] = "Protection",
+-									[3] = "Retribution"
+-									},
+-							[3] = {
+-									[1] = "Beast Mastery",
+-									[2] = "Marksmanship",
+-									[3] = "Survival"
+-									},
+-							[4] = {
+-									[1] = "Assassination",
+-									[2] = "Combat",
+-									[3] = "Subtlety"
+-									},
+-							[5] = {
+-									[1] = "Discipline",
+-									[2] = "Holy",
+-									[3] = "Shadow"
+-									},
+-							[6] = {
+-									[1] = "Blood",
+-									[2] = "Frost",
+-									[3] = "Unholy"
+-									},
+-							[7] = {
+-									[1] = "Elemental",
+-									[2] = "Enhancement",
+-									[3] = "Restoration"
+-									},
+-							[8] = {
+-									[1] = "Arcane",
+-									[2] = "Fire",
+-									[3] = "Frost",
+-									[4] = "Heroic"
+-									},
+-							[9] = {
+-									[1] = "Affliction",
+-									[2] = "Demonology",
+-									[3] = "Destruction"
+-									},
+-							[11] = {
+-									[1] = "Balance",
+-									[2] = "Feral",
+-									[3] = "Guardian",
+-									[4] = "Restoration"
+---									[5] = "Sarseeker",
+---									[6] = "Heroic"
+-									}							
+-							}
+-
+ local customTalentual = {
+     talentualButtons = {},                                    -- storing the buttons
+     worldPortIcon = "inv_7xp_inscription_talenttome01", -- icon for the world port the one u see on the screen
+@@ -237,6 +162,7 @@ customTalentual.tabInfo = {}
+ 
+ function talentHandler.InitializeTalentTabs(player, tabs)
+ 	customTalentual.tabInfo = tabs
++	specTabs = tabs
+ 	-- Building the UI (categoryList/spec cards) depends on tabInfo being fully
+ 	-- populated, so it only happens now that the server has actually sent it,
+ 	-- rather than racing an empty table at file-load time.
+@@ -1112,7 +1038,7 @@ function initialization2()
+ 				print("|cff00ff00[World]|r |cffff0000You can't change specialization while in combat!")
+ 				return
+ 			end
+-			local currentActive = GetActiveSpec(playerClassName)
++			local currentActive = GetActiveSpec()
+ 			if currentActive == tab.id then
+ 				print("Already active specialization")
+ 				return
+@@ -1122,7 +1048,7 @@ function initialization2()
+ 			specPickerFrozen = true
+ 			StaticPopup_Show("TALENTUAL_CONFIRM_SPEC_ACTIVATE", tab.name, nil, {
+ 				onConfirm = function()
+-					local activeNow = GetActiveSpec(playerClassName)
++					local activeNow = GetActiveSpec()
+ 					if activeNow == tab.id then return end -- nothing changed while the popup was open
+ 
+ 					SuppressAutoForgetBriefly()
+@@ -1137,7 +1063,7 @@ function initialization2()
+ 					AIO.Handle("TALENT_SERVER", "ChangeSpecialization", playerClassName, oldActive, tab.id,
+ 						customTalentual.tabInfo[oldActive].SpecSpell, tab.SpecSpell, player)
+ 					delayFunction(0.05, function()
+-						ActiveSpec = GetActiveSpec(playerClassName)
++						ActiveSpec = GetActiveSpec()
+ 						RefreshSpecLayout()
+ 					end)
+ 					-- Jump straight into the talent tree for the newly activated spec,
+@@ -1160,7 +1086,7 @@ function initialization2()
+ 		end)
+ 
+ 		card:SetScript("OnUpdate", function(self)
+-			local isActive = GetActiveSpec(playerClassName) == tab.id
++			local isActive = GetActiveSpec() == tab.id
+ 			local isSelected = SelectedSpecTab == tab.id
+ 
+ 			-- Three tiers, carried entirely by the art itself now (no shade overlay):
+@@ -1277,6 +1203,7 @@ function initialization2()
+ 
+ 	--  show the text on how many is active.
+ 	local function activeTalentualSpells()
++		ActiveSpec = GetActiveSpec()
+ 		talentsremaining = updatetalentpoints()
+ 		HeroTalentsRemaining = HeroTalentPoints
+ 		ClassTalentsRemaining = ClassTalentsPoints
+@@ -2766,7 +2693,7 @@ function initialization2()
+ 			end
+ 
+ 		if categoryId > 0 then
+-			activeTalentualText:SetText(SpecializationName[playerClass][categoryId].." Talents: ")
++			activeTalentualText:SetText(customTalentual.tabInfo[categoryId].name.." Talents: ")
+ 			activeTalentualText:Show()
+ 			activeTalentualNumber:Show()
+ 			activeTalentualClassNumber:Show()
+@@ -2817,7 +2744,7 @@ function initialization2()
+ 
+ 	-- function to open the window
+ 	local function openWindow()
+-		populateList(GetActiveSpec(playerClassName))
++		populateList(GetActiveSpec())
+ 		mainFrame:Show()
+ 		LevelTabs:Hide()
+ 		PlaySound("igSpellBookOpen")
+@@ -2998,7 +2925,7 @@ function initialization2()
+ 	treeButton.ButtonText:SetText("Talents")
+ 	treeButton:SetScript("OnClick", function(self)
+ 		--print("activatingspec")
+-		ActiveSpec = GetActiveSpec(playerClassName)
++		ActiveSpec = GetActiveSpec()
+ 		 populateList(ActiveSpec) 
+ 		 LevelTabs:Show()
+ 		 categoryList:Hide() 
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index ad7ea8b..e93b274 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -408,7 +408,7 @@ end
+ 
+ function talentHandler.LoadTabs(player)
+ 	local characterClass = CLASS_NAMES[player:GetClass()]
+-	local querytabs = CharDBQuery("SELECT * FROM aaa_custom_spell_tab WHERE Class = '"..characterClass.."';" )
++	local querytabs = CharDBQuery("SELECT * FROM aaa_custom_spell_tab WHERE Class = '"..characterClass.."' ORDER BY Id;" )
+ 	if querytabs then
+ 		local tabs = {}
+ 		repeat

@@ -89,33 +89,16 @@ local ActiveSpec = 0
 
 local TalentMinLevel = 10
 
-local SpecSpells = {
-					["WARRIOR"] = {},
-					["PALADIN"] = {},
-					["HUNTER"] = {},
-					["ROGUE"] = {},
-					["PRIEST"] = {},
-					["DEATHKNIGHT"] = {},
-					["SHAMAN"] = {},
-					["MAGE"] = {90023, 90024, 90025},
-					["WARLOCK"] = {},
-					["DRUID"] = {}--, 91107, 10}
-					}
+-- Specialization tabs sent by the server (aaa_custom_spell_tab); filled once they arrive.
+local specTabs = {}
 
-local function GetActiveSpec(class)
-local activespec = 0
-
-	for j, riga in ipairs(SpecSpells[class]) do		--vado a mettere un ciclo che controlla tutte le righe della tabella dei talenti per vedere quale spell talento è stata imparata
-		if IsSpellKnown(riga) then							--aggiunto controllo per vedere se il tipo di talent tree è lo steso del talento da verificare
---			print(tostring(riga))	
-			activespec = j
-		end
+-- Id of the specialization whose SpecSpell the character knows, or 0.
+local function GetActiveSpec()
+	for _, tab in ipairs(specTabs) do
+		if IsSpellKnown(tab.SpecSpell) then return tab.id end
 	end
---print(tostring(activespec))	
-	return activespec
+	return 0
 end
-
-ActiveSpec = GetActiveSpec(playerClassName)
 
 --tipidi talento
 --passive
@@ -160,64 +143,6 @@ local playerclassnames = {
 							[11] = "Druid",
 						}
 
--- local per i nomi delle varie specializzazioni
-local SpecializationName = {
-							[1] = {
-									[1] = "Arms",
-									[2] = "Fury",
-									[3] = "Protection"
-									},
-							[2] = {--paladin
-									[1] = "Holy",
-									[2] = "Protection",
-									[3] = "Retribution"
-									},
-							[3] = {
-									[1] = "Beast Mastery",
-									[2] = "Marksmanship",
-									[3] = "Survival"
-									},
-							[4] = {
-									[1] = "Assassination",
-									[2] = "Combat",
-									[3] = "Subtlety"
-									},
-							[5] = {
-									[1] = "Discipline",
-									[2] = "Holy",
-									[3] = "Shadow"
-									},
-							[6] = {
-									[1] = "Blood",
-									[2] = "Frost",
-									[3] = "Unholy"
-									},
-							[7] = {
-									[1] = "Elemental",
-									[2] = "Enhancement",
-									[3] = "Restoration"
-									},
-							[8] = {
-									[1] = "Arcane",
-									[2] = "Fire",
-									[3] = "Frost",
-									[4] = "Heroic"
-									},
-							[9] = {
-									[1] = "Affliction",
-									[2] = "Demonology",
-									[3] = "Destruction"
-									},
-							[11] = {
-									[1] = "Balance",
-									[2] = "Feral",
-									[3] = "Guardian",
-									[4] = "Restoration"
---									[5] = "Sarseeker",
---									[6] = "Heroic"
-									}							
-							}
-
 local customTalentual = {
     talentualButtons = {},                                    -- storing the buttons
     worldPortIcon = "inv_7xp_inscription_talenttome01", -- icon for the world port the one u see on the screen
@@ -237,6 +162,7 @@ customTalentual.tabInfo = {}
 
 function talentHandler.InitializeTalentTabs(player, tabs)
 	customTalentual.tabInfo = tabs
+	specTabs = tabs
 	-- Building the UI (categoryList/spec cards) depends on tabInfo being fully
 	-- populated, so it only happens now that the server has actually sent it,
 	-- rather than racing an empty table at file-load time.
@@ -300,6 +226,307 @@ end
 
 local TalentualActivated = 1
 
+
+-------------------------------
+-- [Affinity button and selection window]
+-------------------------------
+customTalentual.affinities = {}
+
+function talentHandler.InitializeAffinities(player, affinities)
+	customTalentual.affinities = affinities or {}
+end
+
+local function GetActiveAffinity()
+	for _, affinity in ipairs(customTalentual.affinities) do
+		if IsSpellKnown(affinity.spell) then return affinity end
+	end
+	return nil
+end
+
+local function HasActiveSpec()
+	for _, tab in ipairs(customTalentual.tabInfo) do
+		if IsSpellKnown(tab.SpecSpell) then return true end
+	end
+	return false
+end
+
+-------------------------------
+-- [Affinity tree]
+-------------------------------
+customTalentual.affinityTrees = {}    -- "affinity:spec" -> slots sent by the server
+customTalentual.affinityPoints = 0
+
+local function GetActiveSpecId()
+	for _, tab in ipairs(customTalentual.tabInfo) do
+		if IsSpellKnown(tab.SpecSpell) then return tab.id end
+	end
+	return nil
+end
+
+function talentHandler.InitializeAffinityTree(player, affinityId, spec, slots)
+	customTalentual.affinityTrees[affinityId..":"..spec] = slots or {}
+end
+
+local function SlotCost(slot)
+	local cost = 0
+	for i, spellId in ipairs({ slot.id, slot.id2, slot.id3, slot.id4, slot.id5 }) do
+		if spellId > 0 and IsSpellKnown(spellId) then
+			if slot.TalentType ~= "rank" then return 1 end
+			cost = i
+		end
+	end
+	return cost
+end
+
+-- Names of the spec talents that would fall below their row gate without affinity points.
+local function TalentsLostWithoutAffinity(spec)
+	local slots = {}
+	for _, slot in ipairs(customTalentual.talentualSpells[spec] or {}) do
+		if slot.TT == "spec" and SlotCost(slot) > 0 then table.insert(slots, slot) end
+	end
+	table.sort(slots, function(a, b) return a.MinReqTal < b.MinReqTal end)
+	local lost, kept = {}, {}
+	for _, slot in ipairs(slots) do
+		local points = 0
+		for _, other in ipairs(kept) do
+			if other.MinReqTal < slot.MinReqTal then points = points + SlotCost(other) end
+		end
+		if points >= slot.MinReqTal then
+			table.insert(kept, slot)
+		else
+			table.insert(lost, (GetSpellInfo(slot.id)) or tostring(slot.id))
+		end
+	end
+	return lost
+end
+
+local function CreateAffinityUI(mainFrame, categoryList, itemList)
+	local scale = TotalUIScaling
+	local font = "Fonts\\FRIZQT__.TTF"
+	local tomeIcon = "Interface/Icons/inv_7xp_inscription_talenttome01"
+
+	StaticPopupDialogs["TALENTUAL_CONFIRM_AFFINITY"] = {
+		text = "%s",
+		button1 = "Confirm",
+		button2 = "Cancel",
+		OnAccept = function(self, data)
+			if data and data.onConfirm then data.onConfirm() end
+		end,
+		timeout = 0,
+		whileDead = true,
+		hideOnEscape = true,
+		preferredIndex = 3,
+	}
+
+	-- Selection window: covers the talent frame; a click outside the cards closes it.
+	local panel = CreateFrame("Frame", nil, mainFrame)
+	panel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10*scale, -30*scale)
+	panel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10*scale, 70*scale)
+	panel:SetFrameStrata("HIGH")
+	panel:EnableMouse(true)
+	panel:Hide()
+	local shade = panel:CreateTexture(nil, "BACKGROUND")
+	shade:SetAllPoints(panel)
+	shade:SetTexture(0, 0, 0, 0.9)
+	panel:SetScript("OnMouseUp", function(self) self:Hide() end)
+	panel:SetScript("OnHide", function(self)
+		self:Hide() -- stay closed when the whole talent window is reopened
+		StaticPopup_Hide("TALENTUAL_CONFIRM_AFFINITY")
+	end)
+
+	local function Apply(message, ...)
+		if UnitAffectingCombat("player") then
+			print("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat!")
+			return
+		end
+		AIO.Handle("TALENT_SERVER", message, ...)
+		panel:Hide()
+	end
+
+	local function Confirm(text, message, ...)
+		local args = { ... }
+		if customTalentual.affinityPoints > 0 then
+			text = text.."\n\n"..customTalentual.affinityPoints.." talent points will be refunded."
+			local lost = TalentsLostWithoutAffinity(GetActiveSpecId())
+			if #lost > 0 then
+				text = text.."\nThese specialization talents will be unlearned:\n"..table.concat(lost, ", ")
+			end
+		end
+		StaticPopup_Show("TALENTUAL_CONFIRM_AFFINITY", text, nil, {
+			onConfirm = function() Apply(message, unpack(args)) end,
+		})
+	end
+
+	local cards
+	local function CreateCards()
+		cards = {}
+		local width, height, spacing = 380*scale, 480*scale, 30*scale
+		local count = #customTalentual.affinities
+		for i, affinity in ipairs(customTalentual.affinities) do
+			local card = CreateFrame("Button", nil, panel)
+			card:SetSize(width, height)
+			card:SetPoint("CENTER", panel, "CENTER", (i - (count + 1) / 2) * (width + spacing), 0)
+
+			local background = card:CreateTexture(nil, "BACKGROUND")
+			background:SetAllPoints(card)
+			if affinity.background and affinity.background ~= "" then
+				background:SetTexture(affinity.background)
+				background:SetTexCoord(0.54, 0.79, 0, 0.76) -- same crop as the spec cards
+			else
+				background:SetTexture(0.12, 0.12, 0.16, 1)
+			end
+
+			local icon = CreateFrame("Button", nil, card)
+			icon:SetSize(96*scale, 96*scale)
+			icon:SetPoint("TOP", card, "TOP", 0, -30*scale)
+			local iconTexture = icon:CreateTexture(nil, "ARTWORK")
+			iconTexture:SetAllPoints(icon)
+			SetPortraitToTexture(iconTexture, "Interface/Icons/"..affinity.icon)
+			icon:SetScript("OnEnter", function(self)
+				if not GetSpellInfo(affinity.spell) then return end
+				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+				GameTooltip:SetHyperlink("spell:"..affinity.spell)
+				GameTooltip:Show()
+			end)
+			icon:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+			local name = card:CreateFontString(nil, "OVERLAY")
+			name:SetFont(font, 26*scale, "OUTLINE")
+			name:SetPoint("TOP", icon, "BOTTOM", 0, -20*scale)
+			name:SetText(affinity.name)
+
+			local description = card:CreateFontString(nil, "OVERLAY")
+			description:SetFont(font, 17*scale)
+			description:SetPoint("TOP", name, "BOTTOM", 0, -25*scale)
+			description:SetWidth(width - 30*scale)
+			description:SetText(affinity.description or "")
+
+			local action = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
+			action:SetSize(230*scale, 42*scale)
+			action:SetPoint("BOTTOM", card, "BOTTOM", 0, 20*scale)
+			action:SetText("Choose")
+			action:SetScript("OnClick", function()
+				local active = GetActiveAffinity()
+				if active and active.id == affinity.id then
+					Confirm("Forget "..affinity.name.."?\nIts affinity talents will be forgotten too.", "ForgetAffinity")
+				elseif active then
+					Confirm("Replace "..active.name.." with "..affinity.name.."?\nThe "..active.name.." talents will be forgotten.", "ChooseAffinity", affinity.id)
+				else
+					Apply("ChooseAffinity", affinity.id)
+				end
+			end)
+
+			card:SetScript("OnUpdate", function()
+				local active = GetActiveAffinity()
+				local isActive = active and active.id == affinity.id
+				background:SetDesaturated(not isActive and not card:IsMouseOver())
+				if UnitAffectingCombat("player") then
+					action:SetText("In Combat")
+					action:Disable()
+				elseif isActive then
+					action:SetText("Forget")
+					action:Enable()
+				elseif UnitLevel("player") < affinity.minLevel then
+					action:SetText("Requires level "..affinity.minLevel)
+					action:Disable()
+				else
+					action:SetText("Choose")
+					action:Enable()
+				end
+			end)
+			cards[i] = card
+		end
+	end
+
+	-- Header button at the top centre, above the space reserved for the affinity tree.
+	local button = CreateFrame("Button", nil, mainFrame)
+	button:SetSize(110*scale, 110*scale)
+	button:SetPoint("TOP", mainFrame, "TOP", 0, -40*scale)
+	button:Hide()
+	local buttonIcon = button:CreateTexture(nil, "ARTWORK")
+	buttonIcon:SetAllPoints(button)
+	local label = button:CreateFontString(nil, "OVERLAY")
+	label:SetFont(font, 18*scale, "OUTLINE")
+	label:SetPoint("TOP", button, "BOTTOM", 0, -4*scale)
+
+	local function RequiredLevel()
+		local lowest
+		for _, affinity in ipairs(customTalentual.affinities) do
+			if not lowest or affinity.minLevel < lowest then lowest = affinity.minLevel end
+		end
+		return lowest or 0
+	end
+
+	button:SetScript("OnClick", function()
+		if UnitLevel("player") < RequiredLevel() then return end
+		if panel:IsShown() then
+			panel:Hide()
+		else
+			if not cards then CreateCards() end
+			panel:Show()
+		end
+	end)
+	button:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		GameTooltip:SetText("Affinity")
+		if UnitLevel("player") < RequiredLevel() then
+			GameTooltip:AddLine("Requires level "..RequiredLevel(), 1, 0, 0)
+		else
+			GameTooltip:AddLine("Click to choose an affinity", 1, 1, 1)
+		end
+		GameTooltip:Show()
+	end)
+	button:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+	-- A separate frame drives visibility, because a hidden button gets no OnUpdate.
+	-- One container per affinity and specialization, built on first use. WoW frames can't
+	-- be destroyed, and hidden ones don't run OnUpdate.
+	local treeFrames, requested = {}, {}
+	local function ShowTree(key)
+		for otherKey, frame in pairs(treeFrames) do
+			if otherKey ~= key then frame:Hide() end
+		end
+		if not key then return end
+		local slots = customTalentual.affinityTrees[key]
+		if not slots then return end
+		if not treeFrames[key] then
+			local frame = CreateFrame("Frame", nil, itemList)
+			frame:SetSize(mainFrame:GetSize())
+			-- three rows lower than the other trees, to leave room for the header button
+			frame:SetPoint("CENTER", itemList, "CENTER", 0, -3*65*scale)
+			customTalentual.BuildAffinityButtons(frame, slots)
+			treeFrames[key] = frame
+		end
+		treeFrames[key]:Show()
+	end
+
+	local shownIcon
+	local driver = CreateFrame("Frame", nil, mainFrame)
+	driver:SetScript("OnUpdate", function()
+		-- only on the talent tree view, once a specialization is active
+		if categoryList:IsShown() or #customTalentual.affinities == 0 or not HasActiveSpec() then
+			button:Hide()
+			panel:Hide()
+			ShowTree(nil)
+			return
+		end
+		button:Show()
+		local active = GetActiveAffinity()
+		local key = active and (active.id..":"..GetActiveSpecId())
+		if key and not customTalentual.affinityTrees[key] and not requested[key] then
+			requested[key] = true
+			AIO.Handle("TALENT_SERVER", "LoadAffinityTree", active.id)
+		end
+		ShowTree(key)
+		local icon = active and ("Interface/Icons/"..active.icon) or tomeIcon
+		if icon ~= shownIcon then
+			shownIcon = icon
+			SetPortraitToTexture(buttonIcon, icon)
+		end
+		label:SetText(active and active.name or "Choose Affinity")
+		buttonIcon:SetDesaturated(UnitLevel("player") < RequiredLevel())
+	end)
+end
 
 function initialization2()
 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
@@ -811,7 +1038,7 @@ function initialization2()
 				print("|cff00ff00[World]|r |cffff0000You can't change specialization while in combat!")
 				return
 			end
-			local currentActive = GetActiveSpec(playerClassName)
+			local currentActive = GetActiveSpec()
 			if currentActive == tab.id then
 				print("Already active specialization")
 				return
@@ -821,7 +1048,7 @@ function initialization2()
 			specPickerFrozen = true
 			StaticPopup_Show("TALENTUAL_CONFIRM_SPEC_ACTIVATE", tab.name, nil, {
 				onConfirm = function()
-					local activeNow = GetActiveSpec(playerClassName)
+					local activeNow = GetActiveSpec()
 					if activeNow == tab.id then return end -- nothing changed while the popup was open
 
 					SuppressAutoForgetBriefly()
@@ -836,7 +1063,7 @@ function initialization2()
 					AIO.Handle("TALENT_SERVER", "ChangeSpecialization", playerClassName, oldActive, tab.id,
 						customTalentual.tabInfo[oldActive].SpecSpell, tab.SpecSpell, player)
 					delayFunction(0.05, function()
-						ActiveSpec = GetActiveSpec(playerClassName)
+						ActiveSpec = GetActiveSpec()
 						RefreshSpecLayout()
 					end)
 					-- Jump straight into the talent tree for the newly activated spec,
@@ -859,7 +1086,7 @@ function initialization2()
 		end)
 
 		card:SetScript("OnUpdate", function(self)
-			local isActive = GetActiveSpec(playerClassName) == tab.id
+			local isActive = GetActiveSpec() == tab.id
 			local isSelected = SelectedSpecTab == tab.id
 
 			-- Three tiers, carried entirely by the art itself now (no shade overlay):
@@ -976,6 +1203,7 @@ function initialization2()
 
 	--  show the text on how many is active.
 	local function activeTalentualSpells()
+		ActiveSpec = GetActiveSpec()
 		talentsremaining = updatetalentpoints()
 		HeroTalentsRemaining = HeroTalentPoints
 		ClassTalentsRemaining = ClassTalentsPoints
@@ -1120,7 +1348,13 @@ function initialization2()
 			end
 		end
 		ClassTalentsRemaining = ClassTalentsRemaining -countClass
-		talentsremaining = talentsremaining - count
+		local affinity, spec = GetActiveAffinity(), GetActiveSpecId()
+		local slots = affinity and spec and customTalentual.affinityTrees[affinity.id..":"..spec]
+		customTalentual.affinityPoints = 0
+		for _, slot in ipairs(slots or {}) do
+			customTalentual.affinityPoints = customTalentual.affinityPoints + SlotCost(slot)
+		end
+		talentsremaining = talentsremaining - count - customTalentual.affinityPoints
 		HeroTalentsRemaining = HeroTalentsRemaining - countHeroic
 
 --		Tier1Remaining = Tier1Remaining - CountT1
@@ -1325,7 +1559,7 @@ function initialization2()
 		return arrow
 	end
 
-	local function createItemButtonTalent(parent, index, id, text, icon, onClick, row, column, requiredT1, requiredT2, requiredT3, requiredT4, requiredT5, requiredT6, requiredT7, requiredT8, requiredT9, catId, TT, Arrow1, Arrow2, Arrow3, Arrow4, Arrow5, Arrow6, Arrow7, Arrow8, Arrow9, buttontype, id2, MinReqTal, MinReqLvl, MinReqSpe, id3, id4, id5)
+	local function createItemButtonTalent(parent, index, id, text, icon, onClick, row, column, requiredT1, requiredT2, requiredT3, requiredT4, requiredT5, requiredT6, requiredT7, requiredT8, requiredT9, catId, TT, Arrow1, Arrow2, Arrow3, Arrow4, Arrow5, Arrow6, Arrow7, Arrow8, Arrow9, buttontype, id2, MinReqTal, MinReqLvl, MinReqSpe, id3, id4, id5, affinitySlot, affinitySlots)
 
 		local sizemultiplier = 1
 		local learnable = false
@@ -1506,6 +1740,21 @@ function initialization2()
 			end
 					-- Determine the category of the spell
 			local categoryId = catId
+			if affinitySlot then
+				if tostring(button) == "LeftButton" and learnable then
+					local choice
+					if buttontype == "choice" then
+						choice = IsSpellKnown(id) and id2 or id
+					end
+					AIO.Handle("TALENT_SERVER", "LearnAffinityTalent", affinitySlot.slotId, choice)
+				elseif tostring(button) == "RightButton" and SlotCost(affinitySlot) > 0 then
+					AIO.Handle("TALENT_SERVER", "UnlearnAffinityTalent", affinitySlot.slotId)
+				end
+				delayFunction(0.05, function()
+					self:GetScript("OnEnter")(self)
+				end)
+				return
+			end
 					-- Initialize a variable to keep track of the maximum number of active spells
 			local maxActive = 0
 			if tostring(button) == "LeftButton" then
@@ -1677,7 +1926,7 @@ function initialization2()
 --			local firstlimittalents = 0
 --			local secondlimittalents = 0
 			local buttonscale = 1.05
-			if TT == "class" or TT == "spec" then	--aggiungo il controllo delle righe del talento questo è per il tipo sdi talento class o spec
+			if TT == "class" or TT == "spec" or TT == "affinity" then	--aggiungo il controllo delle righe del talento questo è per il tipo sdi talento class o spec
 				talentsrequired = MinReqTal
 
 --				for j, riga in ipairs(customTalentual.talentualSpells[catId]) do			--vado a mettere unciclo che controlla tutte le righe della tabella dei talenti
@@ -1742,7 +1991,7 @@ function initialization2()
 --			elseif row > firstrowtocheck then
 --				talentpointsused = firstlimittalents
 --			end
-				for j, riga in ipairs(customTalentual.talentualSpells[catId]) do
+				for j, riga in ipairs(affinitySlots or customTalentual.talentualSpells[catId]) do
 					if riga.id > 0 and IsSpellKnown(riga.id) and riga.TT == TT then
 						if riga.MinReqTal < MinReqTal then
 							talentpointsused = talentpointsused + 1
@@ -1772,6 +2021,10 @@ function initialization2()
 				end
 			end
 			
+			
+			if TT == "spec" then
+				talentpointsused = talentpointsused + customTalentual.affinityPoints
+			end
 			
 			if talentpointsused >= talentsrequired then	--se i punti talento usati sono minori di quelli richiesti
 				check = true
@@ -1883,7 +2136,7 @@ function initialization2()
 					end
 				end
 			end		
-			if not suppressAutoForget and self.active == true and learnable == false then
+			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and self.active == true and learnable == false then
 				AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
 				if buttontype == "rank" or buttontype == "choice" then
 					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
@@ -1899,7 +2152,7 @@ function initialization2()
 				end
 				self.active = false
 			elseif self.active == false and learnable == true then
-				if TT == "spec" then
+				if TT == "spec" or TT == "affinity" then
 					if talentsremaining == 0 then
 						learnable = false
 					end
@@ -1937,7 +2190,7 @@ function initialization2()
 --					end	
 				end
 			elseif  self.active == false and learnable == false then
-				if not suppressAutoForget and (buttontype == "rank" or buttontype == "choice") then
+				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and (buttontype == "rank" or buttontype == "choice") then
 					if id2 > 0 and IsSpellKnown(id2) then
 						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
 					end
@@ -2374,7 +2627,7 @@ function initialization2()
 					self.overlay:SetWidth(40*sizemultiplier*TotalUIScaling*buttonscale)
 					self.overlay:SetHeight(40*sizemultiplier*TotalUIScaling*buttonscale)
 					self.overlay:SetPoint("CENTER", iconTexture, "CENTER", 0, 0)
-					if TT == "spec" then
+					if TT == "spec" or TT == "affinity" then
 						if talentsremaining == 0 then
 							self.overlay:SetDesaturated(true)
 						end
@@ -2400,7 +2653,7 @@ function initialization2()
 						self.overlay:SetTexture("Interface/Talentual_UI/DressingRoom")
 						self.overlay:SetTexCoord(CoordsToTexCoords(512, 441, 0, 483, 42))
 						self.overlay:SetDesaturated(true)
-						if TT == "spec" then
+						if TT == "spec" or TT == "affinity" then
 							if talentsremaining == 0 then
 								self.overlay:SetDesaturated(true)
 							end
@@ -2440,7 +2693,7 @@ function initialization2()
 			end
 
 		if categoryId > 0 then
-			activeTalentualText:SetText(SpecializationName[playerClass][categoryId].." Talents: ")
+			activeTalentualText:SetText(customTalentual.tabInfo[categoryId].name.." Talents: ")
 			activeTalentualText:Show()
 			activeTalentualNumber:Show()
 			activeTalentualClassNumber:Show()
@@ -2491,7 +2744,7 @@ function initialization2()
 
 	-- function to open the window
 	local function openWindow()
-		populateList(GetActiveSpec(playerClassName))
+		populateList(GetActiveSpec())
 		mainFrame:Show()
 		LevelTabs:Hide()
 		PlaySound("igSpellBookOpen")
@@ -2672,7 +2925,7 @@ function initialization2()
 	treeButton.ButtonText:SetText("Talents")
 	treeButton:SetScript("OnClick", function(self)
 		--print("activatingspec")
-		ActiveSpec = GetActiveSpec(playerClassName)
+		ActiveSpec = GetActiveSpec()
 		 populateList(ActiveSpec) 
 		 LevelTabs:Show()
 		 categoryList:Hide() 
@@ -2696,6 +2949,21 @@ function initialization2()
 --		LevelFrame.Text:SetPoint("CENTER", LevelFrame, "CENTER", 0, 0)
 --		LevelFrame.Text:SetText(10+10*i)
 --	end
+
+	CreateAffinityUI(mainFrame, categoryList, itemList)
+
+	function customTalentual.BuildAffinityButtons(parent, slots)
+		for i, item in ipairs(slots) do
+			local name, _, icon = GetSpellInfo(item.id)
+			createItemButtonTalent(parent, i, item.id, name or "Unknown Spell",
+				icon or "Interface/talentual_UI/BackgroundSpec", nil, item.row, item.column,
+				item.RSp1, item.RSp2, item.RSp3, item.RSp4, item.RSp5, item.RSp6, item.RSp7, item.RSp8, item.RSp9,
+				item.spec, item.TT,
+				item.Arrow1, item.Arrow2, item.Arrow3, item.Arrow4, item.Arrow5, item.Arrow6, item.Arrow7, item.Arrow8, item.Arrow9,
+				item.TalentType, item.id2, item.MinReqTal, item.MinReqLvl, item.MinReqSpe, item.id3, item.id4, item.id5,
+				item, slots)
+		end
+	end
 
 	local TalentsInitiated = false
 	local function CreateTalentButtons()
@@ -2796,6 +3064,7 @@ function initialization1()
 	-- Specialization/tab metadata (cards) is DB-driven now; initialization2() (which
 	-- builds the actual UI) is called from talentHandler.InitializeTalentTabs once the
 	-- server responds, since it depends on customTalentual.tabInfo being populated.
+	AIO.Handle("TALENT_SERVER", "LoadAffinities")
 	AIO.Handle("TALENT_SERVER", "LoadTabs", playerClassName)
 
 end

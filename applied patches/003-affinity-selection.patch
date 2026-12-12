@@ -1,0 +1,344 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index ed525a1..fc88b44 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -301,6 +301,222 @@ end
+ local TalentualActivated = 1
+ 
+ 
++-------------------------------
++-- [Affinity button and selection window]
++-------------------------------
++customTalentual.affinities = {}
++
++function talentHandler.InitializeAffinities(player, affinities)
++	customTalentual.affinities = affinities or {}
++end
++
++local function GetActiveAffinity()
++	for _, affinity in ipairs(customTalentual.affinities) do
++		if IsSpellKnown(affinity.spell) then return affinity end
++	end
++	return nil
++end
++
++local function HasActiveSpec()
++	for _, tab in ipairs(customTalentual.tabInfo) do
++		if IsSpellKnown(tab.SpecSpell) then return true end
++	end
++	return false
++end
++
++local function CreateAffinityUI(mainFrame, categoryList)
++	local scale = TotalUIScaling
++	local font = "Fonts\\FRIZQT__.TTF"
++	local tomeIcon = "Interface/Icons/inv_7xp_inscription_talenttome01"
++
++	StaticPopupDialogs["TALENTUAL_CONFIRM_AFFINITY"] = {
++		text = "%s",
++		button1 = "Confirm",
++		button2 = "Cancel",
++		OnAccept = function(self, data)
++			if data and data.onConfirm then data.onConfirm() end
++		end,
++		timeout = 0,
++		whileDead = true,
++		hideOnEscape = true,
++		preferredIndex = 3,
++	}
++
++	-- Selection window: covers the talent frame; a click outside the cards closes it.
++	local panel = CreateFrame("Frame", nil, mainFrame)
++	panel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10*scale, -30*scale)
++	panel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10*scale, 70*scale)
++	panel:SetFrameStrata("HIGH")
++	panel:EnableMouse(true)
++	panel:Hide()
++	local shade = panel:CreateTexture(nil, "BACKGROUND")
++	shade:SetAllPoints(panel)
++	shade:SetTexture(0, 0, 0, 0.9)
++	panel:SetScript("OnMouseUp", function(self) self:Hide() end)
++	panel:SetScript("OnHide", function(self)
++		self:Hide() -- stay closed when the whole talent window is reopened
++		StaticPopup_Hide("TALENTUAL_CONFIRM_AFFINITY")
++	end)
++
++	local function Apply(message, ...)
++		if UnitAffectingCombat("player") then
++			print("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat!")
++			return
++		end
++		AIO.Handle("TALENT_SERVER", message, ...)
++		panel:Hide()
++	end
++
++	local function Confirm(text, message, ...)
++		local args = { ... }
++		StaticPopup_Show("TALENTUAL_CONFIRM_AFFINITY", text, nil, {
++			onConfirm = function() Apply(message, unpack(args)) end,
++		})
++	end
++
++	local cards
++	local function CreateCards()
++		cards = {}
++		local width, height, spacing = 380*scale, 480*scale, 30*scale
++		local count = #customTalentual.affinities
++		for i, affinity in ipairs(customTalentual.affinities) do
++			local card = CreateFrame("Button", nil, panel)
++			card:SetSize(width, height)
++			card:SetPoint("CENTER", panel, "CENTER", (i - (count + 1) / 2) * (width + spacing), 0)
++
++			local background = card:CreateTexture(nil, "BACKGROUND")
++			background:SetAllPoints(card)
++			if affinity.background and affinity.background ~= "" then
++				background:SetTexture(affinity.background)
++				background:SetTexCoord(0.54, 0.79, 0, 0.76) -- same crop as the spec cards
++			else
++				background:SetTexture(0.12, 0.12, 0.16, 1)
++			end
++
++			local icon = CreateFrame("Button", nil, card)
++			icon:SetSize(96*scale, 96*scale)
++			icon:SetPoint("TOP", card, "TOP", 0, -30*scale)
++			local iconTexture = icon:CreateTexture(nil, "ARTWORK")
++			iconTexture:SetAllPoints(icon)
++			SetPortraitToTexture(iconTexture, "Interface/Icons/"..affinity.icon)
++			icon:SetScript("OnEnter", function(self)
++				if not GetSpellInfo(affinity.spell) then return end
++				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
++				GameTooltip:SetHyperlink("spell:"..affinity.spell)
++				GameTooltip:Show()
++			end)
++			icon:SetScript("OnLeave", function() GameTooltip:Hide() end)
++
++			local name = card:CreateFontString(nil, "OVERLAY")
++			name:SetFont(font, 26*scale, "OUTLINE")
++			name:SetPoint("TOP", icon, "BOTTOM", 0, -20*scale)
++			name:SetText(affinity.name)
++
++			local description = card:CreateFontString(nil, "OVERLAY")
++			description:SetFont(font, 17*scale)
++			description:SetPoint("TOP", name, "BOTTOM", 0, -25*scale)
++			description:SetWidth(width - 30*scale)
++			description:SetText(affinity.description or "")
++
++			local action = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
++			action:SetSize(230*scale, 42*scale)
++			action:SetPoint("BOTTOM", card, "BOTTOM", 0, 20*scale)
++			action:SetText("Choose")
++			action:SetScript("OnClick", function()
++				local active = GetActiveAffinity()
++				if active and active.id == affinity.id then
++					Confirm("Forget "..affinity.name.."?\nIts affinity talents will be forgotten too.", "ForgetAffinity")
++				elseif active then
++					Confirm("Replace "..active.name.." with "..affinity.name.."?\nThe "..active.name.." talents will be forgotten.", "ChooseAffinity", affinity.id)
++				else
++					Apply("ChooseAffinity", affinity.id)
++				end
++			end)
++
++			card:SetScript("OnUpdate", function()
++				local active = GetActiveAffinity()
++				local isActive = active and active.id == affinity.id
++				background:SetDesaturated(not isActive and not card:IsMouseOver())
++				if UnitAffectingCombat("player") then
++					action:SetText("In Combat")
++					action:Disable()
++				elseif isActive then
++					action:SetText("Forget")
++					action:Enable()
++				elseif UnitLevel("player") < affinity.minLevel then
++					action:SetText("Requires level "..affinity.minLevel)
++					action:Disable()
++				else
++					action:SetText("Choose")
++					action:Enable()
++				end
++			end)
++			cards[i] = card
++		end
++	end
++
++	-- Header button at the top centre, above the space reserved for the affinity tree.
++	local button = CreateFrame("Button", nil, mainFrame)
++	button:SetSize(110*scale, 110*scale)
++	button:SetPoint("TOP", mainFrame, "TOP", 0, -40*scale)
++	button:Hide()
++	local buttonIcon = button:CreateTexture(nil, "ARTWORK")
++	buttonIcon:SetAllPoints(button)
++	local label = button:CreateFontString(nil, "OVERLAY")
++	label:SetFont(font, 18*scale, "OUTLINE")
++	label:SetPoint("TOP", button, "BOTTOM", 0, -4*scale)
++
++	local function RequiredLevel()
++		local lowest
++		for _, affinity in ipairs(customTalentual.affinities) do
++			if not lowest or affinity.minLevel < lowest then lowest = affinity.minLevel end
++		end
++		return lowest or 0
++	end
++
++	button:SetScript("OnClick", function()
++		if UnitLevel("player") < RequiredLevel() then return end
++		if panel:IsShown() then
++			panel:Hide()
++		else
++			if not cards then CreateCards() end
++			panel:Show()
++		end
++	end)
++	button:SetScript("OnEnter", function(self)
++		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
++		GameTooltip:SetText("Affinity")
++		if UnitLevel("player") < RequiredLevel() then
++			GameTooltip:AddLine("Requires level "..RequiredLevel(), 1, 0, 0)
++		else
++			GameTooltip:AddLine("Click to choose an affinity", 1, 1, 1)
++		end
++		GameTooltip:Show()
++	end)
++	button:SetScript("OnLeave", function() GameTooltip:Hide() end)
++
++	-- A separate frame drives visibility, because a hidden button gets no OnUpdate.
++	local shownIcon
++	local driver = CreateFrame("Frame", nil, mainFrame)
++	driver:SetScript("OnUpdate", function()
++		-- only on the talent tree view, once a specialization is active
++		if categoryList:IsShown() or #customTalentual.affinities == 0 or not HasActiveSpec() then
++			button:Hide()
++			panel:Hide()
++			return
++		end
++		button:Show()
++		local active = GetActiveAffinity()
++		local icon = active and ("Interface/Icons/"..active.icon) or tomeIcon
++		if icon ~= shownIcon then
++			shownIcon = icon
++			SetPortraitToTexture(buttonIcon, icon)
++		end
++		label:SetText(active and active.name or "Choose Affinity")
++		buttonIcon:SetDesaturated(UnitLevel("player") < RequiredLevel())
++	end)
++end
++
+ function initialization2()
+ 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
+ 	-- (below) for a short window after activating a specialization. Right after
+@@ -2697,6 +2913,8 @@ function initialization2()
+ --		LevelFrame.Text:SetText(10+10*i)
+ --	end
+ 
++	CreateAffinityUI(mainFrame, categoryList)
++
+ 	local TalentsInitiated = false
+ 	local function CreateTalentButtons()
+ 	--print("sono entrato nella funzione per creare i tralent tab")
+@@ -2796,6 +3014,7 @@ function initialization1()
+ 	-- Specialization/tab metadata (cards) is DB-driven now; initialization2() (which
+ 	-- builds the actual UI) is called from talentHandler.InitializeTalentTabs once the
+ 	-- server responds, since it depends on customTalentual.tabInfo being populated.
++	AIO.Handle("TALENT_SERVER", "LoadAffinities")
+ 	AIO.Handle("TALENT_SERVER", "LoadTabs", playerClassName)
+ 
+ end
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index be093f0..cb51f85 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -352,6 +352,95 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
+     player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")
+ end
+ 
++-- Affinities ---------------------------------------------------------------------------
++-- An affinity is a marker spell, saved per specialization in aaa_custom_specs_backup with
++-- AffinityID > 0, so ChangeSpecialization removes and restores it like any other talent.
++
++local function getAffinities(class)
++    local list = {}
++    local query = CharDBQuery("SELECT ID, Name, AffinitySpell, Icon, Background, Description, MinimumLevel FROM aa_affinity WHERE Class = '"..class.."' ORDER BY SortOrder, ID")
++    if query then
++        repeat
++            table.insert(list, {
++                id = query:GetUInt32(0),
++                name = query:GetString(1),
++                spell = query:GetUInt32(2),
++                icon = query:GetString(3),
++                background = query:GetString(4),
++                description = query:GetString(5),
++                minLevel = query:GetUInt32(6),
++            })
++        until not query:NextRow()
++    end
++    return list
++end
++
++local function getActiveSpec(player, class)
++    for spec, spellId in pairs(getSpecSpells(class)) do
++        if player:HasSpell(spellId) then return spec end
++    end
++    return nil
++end
++
++-- Removes the affinity marker and every affinity talent saved for this specialization.
++local function forgetAffinity(player, class, spec)
++    local where = " WHERE Player = '"..player:GetName().."' AND Class = '"..class..string.format("' AND Specialization = %d AND AffinityID > 0", spec)
++    local query = CharDBQuery("SELECT SpellKnown FROM aaa_custom_specs_backup"..where)
++    if query then
++        repeat
++            player:RemoveSpell(query:GetUInt32(0))
++        until not query:NextRow()
++        CharDBQuery("DELETE FROM aaa_custom_specs_backup"..where)
++    end
++    -- Also catch a marker learned outside this system (for example with a GM command).
++    for _, affinity in ipairs(getAffinities(class)) do
++        if player:HasSpell(affinity.spell) then player:RemoveSpell(affinity.spell) end
++    end
++end
++
++function talentHandler.LoadAffinities(player)
++    AIO.Handle(player, "TALENT_CLIENT", "InitializeAffinities", getAffinities(CLASS_NAMES[player:GetClass()]))
++end
++
++function talentHandler.ChooseAffinity(player, affinityId)
++    if player:IsInCombat() then
++        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat !")
++        return false
++    end
++    local class = CLASS_NAMES[player:GetClass()]
++    local spec = getActiveSpec(player, class)
++    if not spec or not isId(affinityId) then return false end
++
++    local chosen
++    for _, affinity in ipairs(getAffinities(class)) do
++        if affinity.id == affinityId then chosen = affinity end
++    end
++    if not chosen or player:GetLevel() < chosen.minLevel or player:HasSpell(chosen.spell) then
++        return false
++    end
++
++    forgetAffinity(player, class, spec)
++    player:LearnSpell(chosen.spell)
++    if player:HasSpell(chosen.spell) then
++        CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown, AffinityID) VALUES ('"..player:GetName().."','"..class..string.format("',%d,%d,%d)", spec, chosen.spell, chosen.id))
++    else
++        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000That affinity spell is missing on the server.")
++    end
++    player:SaveToDB()
++end
++
++function talentHandler.ForgetAffinity(player)
++    if player:IsInCombat() then
++        player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat !")
++        return false
++    end
++    local class = CLASS_NAMES[player:GetClass()]
++    local spec = getActiveSpec(player, class)
++    if not spec then return false end
++    forgetAffinity(player, class, spec)
++    player:SaveToDB()
++end
++
+ local function showWindowPls(event, player, command)
+     if (command == "rc") then
+         AIO.Handle(player, "TALENT_CLIENT", "talentualOpenUI")
