@@ -300,6 +300,16 @@ local function TalentsLostWithoutAffinity(spec)
 	return lost
 end
 
+-- Offered to the current spec, or already chosen (so it can still be forgotten).
+local function IsOffered(affinity)
+	if IsSpellKnown(affinity.spell) or not affinity.specs then return true end
+	local spec = GetActiveSpecId()
+	for _, allowed in ipairs(affinity.specs) do
+		if allowed == spec then return true end
+	end
+	return false
+end
+
 local function CreateAffinityUI(mainFrame, categoryList, itemList)
 	local scale = TotalUIScaling
 	local font = "Fonts\\FRIZQT__.TTF"
@@ -357,15 +367,63 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 		})
 	end
 
+	-- Cards live in a horizontally scrolling strip; the bar only shows when they don't all fit.
+	local viewWidth = (XSize - 20)*scale
+	local scroll = CreateFrame("ScrollFrame", nil, panel)
+	scroll:SetAllPoints(panel)
+	local content = CreateFrame("Frame", nil, scroll)
+	content:SetSize(viewWidth, (YSize - 100)*scale)
+	scroll:SetScrollChild(content)
+
+	local bar = CreateFrame("Slider", nil, panel)
+	bar:SetOrientation("HORIZONTAL")
+	bar:SetSize(viewWidth - 80*scale, 17)
+	bar:SetPoint("BOTTOM", panel, "BOTTOM", 0, 20*scale)
+	bar:SetBackdrop({
+		bgFile = "Interface\\Buttons\\UI-SliderBar-Background",
+		edgeFile = "Interface\\Buttons\\UI-SliderBar-Border",
+		tile = true, tileSize = 8, edgeSize = 8,
+		insets = { left = 3, right = 3, top = 6, bottom = 6 },
+	})
+	bar:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+	bar:SetMinMaxValues(0, 0)
+	bar:SetValue(0)
+	bar:SetScript("OnValueChanged", function(self, value) scroll:SetHorizontalScroll(value) end)
+
+	local maxScroll = 0
+	scroll:EnableMouseWheel(true)
+	scroll:SetScript("OnMouseWheel", function(self, delta)
+		bar:SetValue(math.min(math.max(bar:GetValue() - delta*100*scale, 0), maxScroll))
+	end)
+
 	local cards
+	local function LayoutCards()
+		local width, spacing = 380*scale, 30*scale
+		local offered = {}
+		for i, affinity in ipairs(customTalentual.affinities) do
+			if IsOffered(affinity) then table.insert(offered, cards[i]) else cards[i]:Hide() end
+		end
+		local total = #offered*width + math.max(#offered - 1, 0)*spacing
+		local start = math.max((viewWidth - total)/2, 0) -- centred when they fit
+		for i, card in ipairs(offered) do
+			card:ClearAllPoints()
+			card:SetPoint("LEFT", content, "LEFT", start + (i - 1)*(width + spacing), 0)
+			card:Show()
+		end
+		content:SetWidth(math.max(total, viewWidth))
+		maxScroll = math.max(total - viewWidth, 0)
+		bar:SetMinMaxValues(0, maxScroll)
+		bar:SetValue(0)
+		scroll:SetHorizontalScroll(0)
+		if maxScroll > 0 then bar:Show() else bar:Hide() end
+	end
+
 	local function CreateCards()
 		cards = {}
-		local width, height, spacing = 380*scale, 480*scale, 30*scale
-		local count = #customTalentual.affinities
+		local width, height = 380*scale, 480*scale
 		for i, affinity in ipairs(customTalentual.affinities) do
-			local card = CreateFrame("Button", nil, panel)
+			local card = CreateFrame("Button", nil, content)
 			card:SetSize(width, height)
-			card:SetPoint("CENTER", panel, "CENTER", (i - (count + 1) / 2) * (width + spacing), 0)
 
 			local background = card:CreateTexture(nil, "BACKGROUND")
 			background:SetAllPoints(card)
@@ -382,6 +440,9 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			local iconTexture = icon:CreateTexture(nil, "ARTWORK")
 			iconTexture:SetAllPoints(icon)
 			SetPortraitToTexture(iconTexture, "Interface/Icons/"..affinity.icon)
+			local ring = icon:CreateTexture(nil, "OVERLAY")
+			ring:SetSize(113*scale, 113*scale)
+			ring:SetPoint("CENTER", icon, "CENTER", 0, 0)
 			icon:SetScript("OnEnter", function(self)
 				if not GetSpellInfo(affinity.spell) then return end
 				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -420,6 +481,11 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 				local active = GetActiveAffinity()
 				local isActive = active and active.id == affinity.id
 				background:SetDesaturated(not isActive and not card:IsMouseOver())
+				-- green: chosen, gold: can be chosen, red: level too low
+				local locked = not isActive and UnitLevel("player") < affinity.minLevel
+				ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..(isActive and "Green" or (locked and "Red" or "Gold")))
+				ring:SetDesaturated(locked)
+				iconTexture:SetDesaturated(locked)
 				if UnitAffectingCombat("player") then
 					action:SetText("In Combat")
 					action:Disable()
@@ -445,14 +511,18 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 	button:Hide()
 	local buttonIcon = button:CreateTexture(nil, "ARTWORK")
 	buttonIcon:SetAllPoints(button)
+	-- circular frame, same art and proportions as the passive talents
+	local ring = button:CreateTexture(nil, "OVERLAY")
+	ring:SetSize(130*scale, 130*scale)
+	ring:SetPoint("CENTER", button, "CENTER", 0, 0)
 	local label = button:CreateFontString(nil, "OVERLAY")
 	label:SetFont(font, 18*scale, "OUTLINE")
-	label:SetPoint("TOP", button, "BOTTOM", 0, -4*scale)
+	label:SetPoint("TOP", button, "BOTTOM", 0, -12*scale)
 
 	local function RequiredLevel()
 		local lowest
 		for _, affinity in ipairs(customTalentual.affinities) do
-			if not lowest or affinity.minLevel < lowest then lowest = affinity.minLevel end
+			if IsOffered(affinity) and (not lowest or affinity.minLevel < lowest) then lowest = affinity.minLevel end
 		end
 		return lowest or 0
 	end
@@ -463,6 +533,7 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			panel:Hide()
 		else
 			if not cards then CreateCards() end
+			LayoutCards()
 			panel:Show()
 		end
 	end)
@@ -500,7 +571,7 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 		treeFrames[key]:Show()
 	end
 
-	local shownIcon
+	local shownIcon, shownSpec
 	local driver = CreateFrame("Frame", nil, mainFrame)
 	driver:SetScript("OnUpdate", function()
 		-- only on the talent tree view, once a specialization is active
@@ -510,7 +581,16 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			ShowTree(nil)
 			return
 		end
-		button:Show()
+		local spec = GetActiveSpecId()
+		if spec ~= shownSpec then
+			shownSpec = spec
+			panel:Hide() -- the offered list depends on the spec
+		end
+		local offered = false
+		for _, affinity in ipairs(customTalentual.affinities) do
+			offered = offered or IsOffered(affinity)
+		end
+		if offered then button:Show() else button:Hide() panel:Hide() end
 		local active = GetActiveAffinity()
 		local key = active and (active.id..":"..GetActiveSpecId())
 		if key and not customTalentual.affinityTrees[key] and not requested[key] then
@@ -524,9 +604,103 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			SetPortraitToTexture(buttonIcon, icon)
 		end
 		label:SetText(active and active.name or "Choose Affinity")
-		buttonIcon:SetDesaturated(UnitLevel("player") < RequiredLevel())
+		-- green: affinity chosen, gold: ready to choose, red: level too low
+		local locked = not active and UnitLevel("player") < RequiredLevel()
+		local colour = active and "Green" or (locked and "Red" or "Gold")
+		ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..colour)
+		ring:SetDesaturated(locked)
+		buttonIcon:SetDesaturated(locked)
 	end)
 end
+
+-------------------------------
+-- [Choice popup and unlearn confirmation]
+-------------------------------
+local choicePopup
+
+local function CreateChoicePopup()
+	local popup = CreateFrame("Frame", "TalentualChoicePopup", customTalentualFrame)
+	popup:SetSize(150*TotalUIScaling, 95*TotalUIScaling)
+	popup:SetFrameStrata("DIALOG")
+	popup:SetClampedToScreen(true)
+	popup:EnableMouse(true)
+	popup:SetBackdrop({
+		bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+		tile = true, tileSize = 16, edgeSize = 16,
+		insets = { left = 4, right = 4, top = 4, bottom = 4 },
+	})
+	popup:SetBackdropColor(0, 0, 0, 0.95)
+	tinsert(UISpecialFrames, "TalentualChoicePopup") -- Escape closes it
+
+	local close = CreateFrame("Button", nil, popup, "UIPanelCloseButton")
+	close:SetSize(24*TotalUIScaling, 24*TotalUIScaling)
+	close:SetPoint("TOPRIGHT", popup, "TOPRIGHT", 0, 0)
+
+	popup.options = {}
+	for i = 1, 2 do
+		local option = CreateFrame("Button", nil, popup)
+		option:SetSize(48*TotalUIScaling, 48*TotalUIScaling)
+		option:SetPoint("BOTTOM", popup, "BOTTOM", (i == 1 and -32 or 32)*TotalUIScaling, 14*TotalUIScaling)
+		option.icon = option:CreateTexture(nil, "ARTWORK")
+		option.icon:SetAllPoints(option)
+		option:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
+		option:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetHyperlink("spell:"..self.spellId)
+			if IsSpellKnown(self.spellId) then GameTooltip:AddLine("Currently chosen", 0, 1, 0) end
+			GameTooltip:Show()
+		end)
+		option:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		option:SetScript("OnClick", function(self)
+			local onPick, spellId = popup.onPick, self.spellId
+			popup:Hide()
+			GameTooltip:Hide()
+			if onPick then onPick(spellId) end
+		end)
+		popup.options[i] = option
+	end
+
+	-- close when the talent it belongs to is no longer on screen (spec or view change)
+	popup:SetScript("OnUpdate", function(self)
+		if not self.anchor:IsVisible() then self:Hide() end
+	end)
+	popup:SetScript("OnHide", function(self)
+		self:Hide() -- stay closed when the talent window is reopened
+		self.onPick = nil
+	end)
+	return popup
+end
+
+-- One frame, reused by every choice talent.
+local function ShowChoicePopup(anchor, spell1, spell2, onPick)
+	choicePopup = choicePopup or CreateChoicePopup()
+	choicePopup.anchor, choicePopup.onPick = anchor, onPick
+	for i, spellId in ipairs({ spell1, spell2 }) do
+		local option = choicePopup.options[i]
+		local _, _, icon = GetSpellInfo(spellId)
+		option.spellId = spellId
+		option.icon:SetTexture(icon)
+		-- once one option is learned, the other one is greyed out
+		option.icon:SetDesaturated(not IsSpellKnown(spellId) and (IsSpellKnown(spell1) or IsSpellKnown(spell2)))
+	end
+	choicePopup:ClearAllPoints()
+	choicePopup:SetPoint("BOTTOM", anchor, "TOP", 0, 5*TotalUIScaling)
+	choicePopup:Show()
+end
+
+StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
+	text = "%s",
+	button1 = "Unlearn",
+	button2 = "Cancel",
+	OnAccept = function(self, data)
+		if data and data.onConfirm then data.onConfirm() end
+	end,
+	timeout = 0,
+	whileDead = true,
+	hideOnEscape = true,
+	preferredIndex = 3,
+}
 
 function initialization2()
 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
@@ -952,6 +1126,10 @@ function initialization2()
 		card.Icon:SetSize(84*TotalUIScaling, 84*TotalUIScaling)
 		card.Icon:SetPoint("TOP", card, "TOP", 0, -20*TotalUIScaling)
 		SetPortraitToTexture(card.Icon, ("interface/Icons/"..tab.icon))
+		-- round frame like the passive talents (colour is set in OnUpdate)
+		card.Ring = card:CreateTexture(nil, "OVERLAY")
+		card.Ring:SetSize(99*TotalUIScaling, 99*TotalUIScaling)
+		card.Ring:SetPoint("CENTER", card.Icon, "CENTER", 0, 0)
 
 		card.Name = card:CreateFontString()
 		card.Name:SetFont("Fonts\\FRIZQT__.TTF", 28*TotalUIScaling, "OUTLINE")
@@ -1088,6 +1266,8 @@ function initialization2()
 		card:SetScript("OnUpdate", function(self)
 			local isActive = GetActiveSpec() == tab.id
 			local isSelected = SelectedSpecTab == tab.id
+			card.Ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..(isActive and "Green" or "Gold"))
+			card.Ring:SetDesaturated(not isActive and not isSelected) -- dimmed with the rest of the card
 
 			-- Three tiers, carried entirely by the art itself now (no shade overlay):
 			-- plain (desaturated/dimmed) < hovered/selected (full color) < active (full color + brighter)
@@ -1695,10 +1875,10 @@ function initialization2()
 				if self.active then
 					if IsSpellKnown(id) then
 						itemTooltip:AddLine("This spell is active", 0, 1, 0)
-						itemTooltip2:AddLine("Left click to switch to this talent", 1, 1, 1)
+						itemTooltip2:AddLine("Left click to choose", 1, 1, 1)
 					else
 						itemTooltip2:AddLine("This spell is active", 0, 1, 0)
-						itemTooltip:AddLine("Left click to switch to this talent", 1, 1, 1)
+						itemTooltip:AddLine("Left click to choose", 1, 1, 1)
 					end
 				else
 					itemTooltip:AddLine("This spell is not active", 1, 0, 0)
@@ -1733,9 +1913,46 @@ function initialization2()
 			itemTooltip2:Hide()
 		end)
 
-		button:SetScript("OnMouseUp", function(self, button)
+		local function OnTalentClick(self, button, confirmed)
 			if UnitAffectingCombat("player") then
 				print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
+				return
+			end
+			-- unlearning asks first; the confirmation calls back with confirmed = true
+			if button == "RightButton" and not confirmed then
+				local known
+				for _, spellId in ipairs({ id, id2, id3, id4, id5 }) do
+					if spellId > 0 and IsSpellKnown(spellId) then known = spellId end
+				end
+				if known and TT ~= "BS" then
+					local question = (buttontype == "rank" and "Remove one rank of " or "Unlearn ")..(GetSpellInfo(known) or "this talent").."?"
+					StaticPopup_Show("TALENTUAL_CONFIRM_UNLEARN", question.."\nTalents that depend on it may be unlearned too.", nil, {
+						onConfirm = function()
+							if self:IsVisible() then OnTalentClick(self, "RightButton", true) end
+						end,
+					})
+				end
+				return
+			end
+			-- choice talents open the popup with both options
+			if button == "LeftButton" and buttontype == "choice" then
+				if learnable or self.active then
+					ShowChoicePopup(self, id, id2, function(chosen)
+						if UnitAffectingCombat("player") then
+							print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
+							return
+						end
+						if IsSpellKnown(chosen) then return end
+						local other = chosen == id and id2 or id
+						if affinitySlot then
+							AIO.Handle("TALENT_SERVER", "LearnAffinityTalent", affinitySlot.slotId, chosen)
+						elseif IsSpellKnown(other) then
+							AIO.Handle("TALENT_SERVER", "talentualSwapChoice", chosen, other, UnitName("player"), catId, playerClassName)
+						else
+							AIO.Handle("TALENT_SERVER", "talentualActivate", chosen, UnitName("player"), catId, playerClassName)
+						end
+					end)
+				end
 				return
 			end
 					-- Determine the category of the spell
@@ -1751,7 +1968,7 @@ function initialization2()
 					AIO.Handle("TALENT_SERVER", "UnlearnAffinityTalent", affinitySlot.slotId)
 				end
 				delayFunction(0.05, function()
-					self:GetScript("OnEnter")(self)
+					if self:IsMouseOver() then self:GetScript("OnEnter")(self) end
 				end)
 				return
 			end
@@ -1875,9 +2092,10 @@ function initialization2()
 
 			end
 			delayFunction(0.05, function()
-				self:GetScript("OnEnter")(self)
+				if self:IsMouseOver() then self:GetScript("OnEnter")(self) end
 			end)
-		end)
+		end
+		button:SetScript("OnMouseUp", OnTalentClick)
 
 		button:SetScript("OnUpdate", function(self, elapsed, ...)	
 

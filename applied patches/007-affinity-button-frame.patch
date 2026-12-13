@@ -1,0 +1,33 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 5136f71..dda847c 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -445,9 +445,13 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 	button:Hide()
+ 	local buttonIcon = button:CreateTexture(nil, "ARTWORK")
+ 	buttonIcon:SetAllPoints(button)
++	-- circular frame, same art and proportions as the passive talents
++	local ring = button:CreateTexture(nil, "OVERLAY")
++	ring:SetSize(130*scale, 130*scale)
++	ring:SetPoint("CENTER", button, "CENTER", 0, 0)
+ 	local label = button:CreateFontString(nil, "OVERLAY")
+ 	label:SetFont(font, 18*scale, "OUTLINE")
+-	label:SetPoint("TOP", button, "BOTTOM", 0, -4*scale)
++	label:SetPoint("TOP", button, "BOTTOM", 0, -12*scale)
+ 
+ 	local function RequiredLevel()
+ 		local lowest
+@@ -524,7 +528,12 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 			SetPortraitToTexture(buttonIcon, icon)
+ 		end
+ 		label:SetText(active and active.name or "Choose Affinity")
+-		buttonIcon:SetDesaturated(UnitLevel("player") < RequiredLevel())
++		-- green: affinity chosen, gold: ready to choose, red: level too low
++		local locked = not active and UnitLevel("player") < RequiredLevel()
++		local colour = active and "Green" or (locked and "Red" or "Gold")
++		ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..colour)
++		ring:SetDesaturated(locked)
++		buttonIcon:SetDesaturated(locked)
+ 	end)
+ end
+ 

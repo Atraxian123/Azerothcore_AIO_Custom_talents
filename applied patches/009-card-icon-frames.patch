@@ -1,0 +1,46 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 5592af8..f1130ad 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -440,6 +440,9 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 			local iconTexture = icon:CreateTexture(nil, "ARTWORK")
+ 			iconTexture:SetAllPoints(icon)
+ 			SetPortraitToTexture(iconTexture, "Interface/Icons/"..affinity.icon)
++			local ring = icon:CreateTexture(nil, "OVERLAY")
++			ring:SetSize(113*scale, 113*scale)
++			ring:SetPoint("CENTER", icon, "CENTER", 0, 0)
+ 			icon:SetScript("OnEnter", function(self)
+ 				if not GetSpellInfo(affinity.spell) then return end
+ 				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+@@ -478,6 +481,11 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 				local active = GetActiveAffinity()
+ 				local isActive = active and active.id == affinity.id
+ 				background:SetDesaturated(not isActive and not card:IsMouseOver())
++				-- green: chosen, gold: can be chosen, red: level too low
++				local locked = not isActive and UnitLevel("player") < affinity.minLevel
++				ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..(isActive and "Green" or (locked and "Red" or "Gold")))
++				ring:SetDesaturated(locked)
++				iconTexture:SetDesaturated(locked)
+ 				if UnitAffectingCombat("player") then
+ 					action:SetText("In Combat")
+ 					action:Disable()
+@@ -1118,6 +1126,10 @@ function initialization2()
+ 		card.Icon:SetSize(84*TotalUIScaling, 84*TotalUIScaling)
+ 		card.Icon:SetPoint("TOP", card, "TOP", 0, -20*TotalUIScaling)
+ 		SetPortraitToTexture(card.Icon, ("interface/Icons/"..tab.icon))
++		-- round frame like the passive talents (colour is set in OnUpdate)
++		card.Ring = card:CreateTexture(nil, "OVERLAY")
++		card.Ring:SetSize(99*TotalUIScaling, 99*TotalUIScaling)
++		card.Ring:SetPoint("CENTER", card.Icon, "CENTER", 0, 0)
+ 
+ 		card.Name = card:CreateFontString()
+ 		card.Name:SetFont("Fonts\\FRIZQT__.TTF", 28*TotalUIScaling, "OUTLINE")
+@@ -1254,6 +1266,8 @@ function initialization2()
+ 		card:SetScript("OnUpdate", function(self)
+ 			local isActive = GetActiveSpec() == tab.id
+ 			local isSelected = SelectedSpecTab == tab.id
++			card.Ring:SetTexture("Interface/talentual_UI/PassiveFrame_"..(isActive and "Green" or "Gold"))
++			card.Ring:SetDesaturated(not isActive and not isSelected) -- dimmed with the rest of the card
+ 
+ 			-- Three tiers, carried entirely by the art itself now (no shade overlay):
+ 			-- plain (desaturated/dimmed) < hovered/selected (full color) < active (full color + brighter)

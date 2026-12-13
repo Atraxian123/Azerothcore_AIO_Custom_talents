@@ -1,0 +1,184 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 9f96e62..5136f71 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -528,6 +528,95 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 	end)
+ end
+ 
++-------------------------------
++-- [Choice popup and unlearn confirmation]
++-------------------------------
++local choicePopup
++
++local function CreateChoicePopup()
++	local popup = CreateFrame("Frame", "TalentualChoicePopup", customTalentualFrame)
++	popup:SetSize(150*TotalUIScaling, 95*TotalUIScaling)
++	popup:SetFrameStrata("DIALOG")
++	popup:SetClampedToScreen(true)
++	popup:EnableMouse(true)
++	popup:SetBackdrop({
++		bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
++		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
++		tile = true, tileSize = 16, edgeSize = 16,
++		insets = { left = 4, right = 4, top = 4, bottom = 4 },
++	})
++	popup:SetBackdropColor(0, 0, 0, 0.95)
++	tinsert(UISpecialFrames, "TalentualChoicePopup") -- Escape closes it
++
++	local close = CreateFrame("Button", nil, popup, "UIPanelCloseButton")
++	close:SetSize(24*TotalUIScaling, 24*TotalUIScaling)
++	close:SetPoint("TOPRIGHT", popup, "TOPRIGHT", 0, 0)
++
++	popup.options = {}
++	for i = 1, 2 do
++		local option = CreateFrame("Button", nil, popup)
++		option:SetSize(48*TotalUIScaling, 48*TotalUIScaling)
++		option:SetPoint("BOTTOM", popup, "BOTTOM", (i == 1 and -32 or 32)*TotalUIScaling, 14*TotalUIScaling)
++		option.icon = option:CreateTexture(nil, "ARTWORK")
++		option.icon:SetAllPoints(option)
++		option:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
++		option:SetScript("OnEnter", function(self)
++			GameTooltip:SetOwner(self, "ANCHOR_TOP")
++			GameTooltip:SetHyperlink("spell:"..self.spellId)
++			if IsSpellKnown(self.spellId) then GameTooltip:AddLine("Currently chosen", 0, 1, 0) end
++			GameTooltip:Show()
++		end)
++		option:SetScript("OnLeave", function() GameTooltip:Hide() end)
++		option:SetScript("OnClick", function(self)
++			local onPick, spellId = popup.onPick, self.spellId
++			popup:Hide()
++			GameTooltip:Hide()
++			if onPick then onPick(spellId) end
++		end)
++		popup.options[i] = option
++	end
++
++	-- close when the talent it belongs to is no longer on screen (spec or view change)
++	popup:SetScript("OnUpdate", function(self)
++		if not self.anchor:IsVisible() then self:Hide() end
++	end)
++	popup:SetScript("OnHide", function(self)
++		self:Hide() -- stay closed when the talent window is reopened
++		self.onPick = nil
++	end)
++	return popup
++end
++
++-- One frame, reused by every choice talent.
++local function ShowChoicePopup(anchor, spell1, spell2, onPick)
++	choicePopup = choicePopup or CreateChoicePopup()
++	choicePopup.anchor, choicePopup.onPick = anchor, onPick
++	for i, spellId in ipairs({ spell1, spell2 }) do
++		local option = choicePopup.options[i]
++		local _, _, icon = GetSpellInfo(spellId)
++		option.spellId = spellId
++		option.icon:SetTexture(icon)
++		-- once one option is learned, the other one is greyed out
++		option.icon:SetDesaturated(not IsSpellKnown(spellId) and (IsSpellKnown(spell1) or IsSpellKnown(spell2)))
++	end
++	choicePopup:ClearAllPoints()
++	choicePopup:SetPoint("BOTTOM", anchor, "TOP", 0, 5*TotalUIScaling)
++	choicePopup:Show()
++end
++
++StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
++	text = "%s",
++	button1 = "Unlearn",
++	button2 = "Cancel",
++	OnAccept = function(self, data)
++		if data and data.onConfirm then data.onConfirm() end
++	end,
++	timeout = 0,
++	whileDead = true,
++	hideOnEscape = true,
++	preferredIndex = 3,
++}
++
+ function initialization2()
+ 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
+ 	-- (below) for a short window after activating a specialization. Right after
+@@ -1695,10 +1784,10 @@ function initialization2()
+ 				if self.active then
+ 					if IsSpellKnown(id) then
+ 						itemTooltip:AddLine("This spell is active", 0, 1, 0)
+-						itemTooltip2:AddLine("Left click to switch to this talent", 1, 1, 1)
++						itemTooltip2:AddLine("Left click to choose", 1, 1, 1)
+ 					else
+ 						itemTooltip2:AddLine("This spell is active", 0, 1, 0)
+-						itemTooltip:AddLine("Left click to switch to this talent", 1, 1, 1)
++						itemTooltip:AddLine("Left click to choose", 1, 1, 1)
+ 					end
+ 				else
+ 					itemTooltip:AddLine("This spell is not active", 1, 0, 0)
+@@ -1733,10 +1822,47 @@ function initialization2()
+ 			itemTooltip2:Hide()
+ 		end)
+ 
+-		button:SetScript("OnMouseUp", function(self, button)
++		local function OnTalentClick(self, button, confirmed)
+ 			if UnitAffectingCombat("player") then
+ 				print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
+ 				return
++			end
++			-- unlearning asks first; the confirmation calls back with confirmed = true
++			if button == "RightButton" and not confirmed then
++				local known
++				for _, spellId in ipairs({ id, id2, id3, id4, id5 }) do
++					if spellId > 0 and IsSpellKnown(spellId) then known = spellId end
++				end
++				if known and TT ~= "BS" then
++					local question = (buttontype == "rank" and "Remove one rank of " or "Unlearn ")..(GetSpellInfo(known) or "this talent").."?"
++					StaticPopup_Show("TALENTUAL_CONFIRM_UNLEARN", question.."\nTalents that depend on it may be unlearned too.", nil, {
++						onConfirm = function()
++							if self:IsVisible() then OnTalentClick(self, "RightButton", true) end
++						end,
++					})
++				end
++				return
++			end
++			-- choice talents open the popup with both options
++			if button == "LeftButton" and buttontype == "choice" then
++				if learnable or self.active then
++					ShowChoicePopup(self, id, id2, function(chosen)
++						if UnitAffectingCombat("player") then
++							print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
++							return
++						end
++						if IsSpellKnown(chosen) then return end
++						local other = chosen == id and id2 or id
++						if affinitySlot then
++							AIO.Handle("TALENT_SERVER", "LearnAffinityTalent", affinitySlot.slotId, chosen)
++						elseif IsSpellKnown(other) then
++							AIO.Handle("TALENT_SERVER", "talentualSwapChoice", chosen, other, UnitName("player"), catId, playerClassName)
++						else
++							AIO.Handle("TALENT_SERVER", "talentualActivate", chosen, UnitName("player"), catId, playerClassName)
++						end
++					end)
++				end
++				return
+ 			end
+ 					-- Determine the category of the spell
+ 			local categoryId = catId
+@@ -1751,7 +1877,7 @@ function initialization2()
+ 					AIO.Handle("TALENT_SERVER", "UnlearnAffinityTalent", affinitySlot.slotId)
+ 				end
+ 				delayFunction(0.05, function()
+-					self:GetScript("OnEnter")(self)
++					if self:IsMouseOver() then self:GetScript("OnEnter")(self) end
+ 				end)
+ 				return
+ 			end
+@@ -1875,9 +2001,10 @@ function initialization2()
+ 
+ 			end
+ 			delayFunction(0.05, function()
+-				self:GetScript("OnEnter")(self)
++				if self:IsMouseOver() then self:GetScript("OnEnter")(self) end
+ 			end)
+-		end)
++		end
++		button:SetScript("OnMouseUp", OnTalentClick)
+ 
+ 		button:SetScript("OnUpdate", function(self, elapsed, ...)	
+ 

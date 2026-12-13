@@ -556,7 +556,27 @@ local function getAffinities(class)
             })
         until not query:NextRow()
     end
+    -- specialization restrictions; no rows for an affinity means every spec may use it
+    local specs = CharDBQuery("SELECT s.IDAffinity, s.Specialization FROM aa_affinity_spec s JOIN aa_affinity a ON a.ID = s.IDAffinity WHERE a.Class = '"..class.."'")
+    if specs then
+        repeat
+            for _, affinity in ipairs(list) do
+                if affinity.id == specs:GetUInt32(0) then
+                    affinity.specs = affinity.specs or {}
+                    table.insert(affinity.specs, specs:GetUInt32(1))
+                end
+            end
+        until not specs:NextRow()
+    end
     return list
+end
+
+local function allowedForSpec(affinity, spec)
+    if not affinity.specs then return true end
+    for _, allowed in ipairs(affinity.specs) do
+        if allowed == spec then return true end
+    end
+    return false
 end
 
 -- Removes the affinity marker and every affinity talent saved for this specialization.
@@ -595,7 +615,7 @@ function talentHandler.ChooseAffinity(player, affinityId)
     for _, affinity in ipairs(getAffinities(class)) do
         if affinity.id == affinityId then chosen = affinity end
     end
-    if not chosen or player:GetLevel() < chosen.minLevel or player:HasSpell(chosen.spell) then
+    if not chosen or not allowedForSpec(chosen, spec) or player:GetLevel() < chosen.minLevel or player:HasSpell(chosen.spell) then
         return false
     end
 
@@ -649,6 +669,10 @@ end
 function talentHandler.LearnAffinityTalent(player, slotId, choiceSpell)
     local class, spec, affinityId, tree, s = affinityRequest(player, slotId)
     if not class then return false end
+    -- an affinity restricted after it was chosen can only be unlearned or forgotten
+    for _, affinity in ipairs(getAffinities(class)) do
+        if affinity.id == affinityId and not allowedForSpec(affinity, spec) then return false end
+    end
     local before = slotCost(player, s)
     local learn, remove, costs = {}, {}, before == 0
 
