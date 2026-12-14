@@ -1,0 +1,293 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 2d30100..588a790 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -2125,19 +2125,6 @@ function initialization2()
+ 
+ 		button:SetScript("OnUpdate", function(self, elapsed, ...)	
+ 
+-		if TT == "BS" then
+-			if learnable == true then
+-				if IsSpellKnown(id) == false then
+-					AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
+-				else
+-					self.active = true
+-				end
+-			end
+-		end
+-		
+---		if TT == "Other" then
+---		end
+-		
+ 			self.active = false
+ 			isActive = IsSpellKnown(id)
+ 			if buttontype == "rank" then
+@@ -2380,7 +2367,7 @@ function initialization2()
+ 					end
+ 				end
+ 			end		
+-			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and self.active == true and learnable == false then
++			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and self.active == true and learnable == false then
+ 				AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+ 				if buttontype == "rank" or buttontype == "choice" then
+ 					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+@@ -2434,7 +2421,7 @@ function initialization2()
+ --					end	
+ 				end
+ 			elseif  self.active == false and learnable == false then
+-				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and (buttontype == "rank" or buttontype == "choice") then
++				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and (buttontype == "rank" or buttontype == "choice") then
+ 					if id2 > 0 and IsSpellKnown(id2) then
+ 						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+ 					end
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index 24477ba..f435abd 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -188,12 +188,12 @@ local function canLearnTreeSpell(player, class, spec, spellId)
+ end
+ 
+ local function saveSpell(player, class, spec, spellId, affinityId)
+-    CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown, AffinityID) VALUES ('"..player:GetName().."','"..class..string.format("',%d,%d,%d)", spec, spellId, affinityId))
++    CharDBQuery(string.format("REPLACE INTO aa_character_talents (guid, Specialization, SpellKnown, AffinityID) VALUES (%d, %d, %d, %d)", player:GetGUIDLow(), spec, spellId, affinityId))
+ end
+ 
+ local function removeSpell(player, class, spec, spellId)
+     player:RemoveSpell(spellId)
+-    CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..player:GetName().."' AND Class = '"..class..string.format("' AND Specialization = %d AND SpellKnown = %d", spec, spellId))
++    CharDBQuery(string.format("DELETE FROM aa_character_talents WHERE guid = %d AND Specialization = %d AND SpellKnown = %d", player:GetGUIDLow(), spec, spellId))
+ end
+ 
+ -- Unlearns affinity and specialization talents that no longer meet their requirements.
+@@ -223,12 +223,46 @@ local function pruneTrees(player, class, spec)
+     end
+ end
+ 
++-- Baseline ("BS") talents are granted and revoked here, so the talent window isn't needed.
++local function grantBaseline(player)
++    local class = CLASS_NAMES[player:GetClass()]
++    local spec = getActiveSpec(player, class)
++    if not spec then return end
++    local tree, talents, specSpell = specTree(class, spec), talentSpells(), getSpecSpells(class)[spec]
++
++    for _ = 1, 10 do -- repeat so that chains of baseline prerequisites resolve
++        local wanted = {}
++        for _, s in ipairs(tree) do
++            if s.TT == "BS" and s.id > 0 and s.id ~= specSpell then
++                -- row gates don't apply to baseline talents, only level and prerequisites
++                wanted[s.id] = wanted[s.id] or requirementsMet(player, s, tree, s.MinReqTal, talents)
++            end
++        end
++        local changed = false
++        for spellId, qualifies in pairs(wanted) do
++            if qualifies and not player:HasSpell(spellId) then
++                player:LearnSpell(spellId)
++                if player:HasSpell(spellId) then
++                    saveSpell(player, class, spec, spellId, 0)
++                    changed = true
++                end
++            elseif not qualifies and player:HasSpell(spellId)
++                -- only take back what this system granted, never a trained spell
++                and CharDBQuery(string.format("SELECT 1 FROM aa_character_talents WHERE guid = %d AND Specialization = %d AND SpellKnown = %d", player:GetGUIDLow(), spec, spellId)) then
++                removeSpell(player, class, spec, spellId)
++                changed = true
++            end
++        end
++        if not changed then break end
++    end
++end
++
+ function talentHandler.talentualActivate(player, spellId, _, spec)--, itemType)
+     if player:IsInCombat() then
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+         return false
+     end
+-    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
++    local class = CLASS_NAMES[player:GetClass()]
+     if not isSpec(class, spec) or not canLearnTreeSpell(player, class, spec, spellId) then
+         return false
+     end
+@@ -237,7 +271,8 @@ function talentHandler.talentualActivate(player, spellId, _, spec)--, itemType)
+         return false
+     end
+     player:LearnSpell(spellId)
+-	local	queryspells = CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown) VALUES ('"..name.. "','"..class.. "',"..tostring(spec)..","..tostring(spellId)..")")
++	saveSpell(player, class, spec, spellId, 0)
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -246,13 +281,14 @@ function talentHandler.talentualDeactivate(player, spellId, _, spec)--, itemType
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+         return false
+     end
+-    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
++    local class = CLASS_NAMES[player:GetClass()]
+     if not isSpec(class, spec) or not isClassTalent(class, spellId) then
+         return false
+     end
+     player:RemoveSpell(spellId)
+-	local	queryspells = CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.. "' AND Class = '"..class.. "' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
++	removeSpell(player, class, spec, spellId)
+ 	pruneTrees(player, class, spec)
++	grantBaseline(player)
+ 	player:SaveToDB()
+ end
+ 
+@@ -267,7 +303,7 @@ function talentHandler.talentualSwapChoice(player, newSpellId, oldSpellId, _, sp
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+         return false
+     end
+-    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
++    local class = CLASS_NAMES[player:GetClass()]
+     -- Both options must belong to the same talent, and the old one must really be known.
+     if not isSpec(class, spec) or not isClassTalent(class, newSpellId, oldSpellId) or not player:HasSpell(oldSpellId) then
+         return false
+@@ -276,8 +312,9 @@ function talentHandler.talentualSwapChoice(player, newSpellId, oldSpellId, _, sp
+         player:LearnSpell(newSpellId)
+     end
+     player:RemoveSpell(oldSpellId)
+-    CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."' AND SpellKnown = "..tostring(oldSpellId).." AND Specialization = "..tostring(spec))
+-    CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown) VALUES ('"..name.."','"..class.."',"..tostring(spec)..","..tostring(newSpellId)..")")
++    removeSpell(player, class, spec, oldSpellId)
++    saveSpell(player, class, spec, newSpellId, 0)
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -286,17 +323,18 @@ function talentHandler.unLearnAllTalentuals(player, spellId, _, spec)--, itemTyp
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't use talentual while in combat !")
+         return false
+     end
+-    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
++    local class = CLASS_NAMES[player:GetClass()]
+     if not isSpec(class, spec) or not isClassTalent(class, spellId) then
+         return false
+     end
+     player:RemoveSpell(spellId)
+     -- Previously this only removed the spell for the current session and left the
+-    -- aaa_custom_specs_backup row in place, so a "reset all talents" followed by
++    -- saved row in place, so a "reset all talents" followed by
+     -- switching specs away and back would silently re-teach the talents the reset
+     -- was supposed to have cleared.
+-    CharDBQuery("DELETE FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."' AND SpellKnown = "..tostring(spellId).." AND Specialization = "..tostring(spec))
++    removeSpell(player, class, spec, spellId)
+     pruneTrees(player, class, spec)
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -496,7 +534,7 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change specialization while in combat !")
+         return false
+     end
+-    local name, class = player:GetName(), CLASS_NAMES[player:GetClass()]
++    local class = CLASS_NAMES[player:GetClass()]
+     local specSpells = getSpecSpells(class)
+     if not isId(SpectToactivate) or not specSpells[SpectToactivate] then
+         return false
+@@ -511,7 +549,7 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
+     if next(oldSpecs) == nil then oldSpecs[1] = true end
+ 
+     local saved = {}
+-    local query = CharDBQuery("SELECT Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '"..name.."' AND Class = '"..class.."'")
++    local query = CharDBQuery(string.format("SELECT Specialization, SpellKnown FROM aa_character_talents WHERE guid = %d", player:GetGUIDLow()))
+     if query then
+         repeat
+             table.insert(saved, { spec = query:GetInt32(0), id = query:GetInt32(1) })
+@@ -532,12 +570,13 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
+ --Aggiunta la richiesta di reimparare le spell di specializzazione	
+ --	SKILL.AutoLearn(player, (player:GetLevel()-1))
+ 
++    grantBaseline(player)
+     player:SaveToDB()
+     player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")
+ end
+ 
+ -- Affinities ---------------------------------------------------------------------------
+--- An affinity is a marker spell, saved per specialization in aaa_custom_specs_backup with
++-- An affinity is a marker spell, saved per specialization in aa_character_talents with
+ -- AffinityID > 0, so ChangeSpecialization removes and restores it like any other talent.
+ 
+ local function getAffinities(class)
+@@ -586,13 +625,13 @@ end
+ -- Removes the affinity marker and every affinity talent saved for this specialization.
+ local function forgetAffinity(player, class, spec)
+     local refunded = spentPoints(player, affinityTree(class, spec, activeAffinity(player, class)), "affinity")
+-    local where = " WHERE Player = '"..player:GetName().."' AND Class = '"..class..string.format("' AND Specialization = %d AND AffinityID > 0", spec)
+-    local query = CharDBQuery("SELECT SpellKnown FROM aaa_custom_specs_backup"..where)
++    local where = string.format(" WHERE guid = %d AND Specialization = %d AND AffinityID > 0", player:GetGUIDLow(), spec)
++    local query = CharDBQuery("SELECT SpellKnown FROM aa_character_talents"..where)
+     if query then
+         repeat
+             player:RemoveSpell(query:GetUInt32(0))
+         until not query:NextRow()
+-        CharDBQuery("DELETE FROM aaa_custom_specs_backup"..where)
++        CharDBQuery("DELETE FROM aa_character_talents"..where)
+     end
+     -- Also catch a marker learned outside this system (for example with a GM command).
+     for _, affinity in ipairs(getAffinities(class)) do
+@@ -626,10 +665,11 @@ function talentHandler.ChooseAffinity(player, affinityId)
+     forgetAffinity(player, class, spec)
+     player:LearnSpell(chosen.spell)
+     if player:HasSpell(chosen.spell) then
+-        CharDBQuery("INSERT INTO aaa_custom_specs_backup (Player, Class, Specialization, SpellKnown, AffinityID) VALUES ('"..player:GetName().."','"..class..string.format("',%d,%d,%d)", spec, chosen.spell, chosen.id))
++        saveSpell(player, class, spec, chosen.spell, chosen.id)
+     else
+         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000That affinity spell is missing on the server.")
+     end
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -642,6 +682,7 @@ function talentHandler.ForgetAffinity(player)
+     local spec = getActiveSpec(player, class)
+     if not spec then return false end
+     forgetAffinity(player, class, spec)
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -714,6 +755,7 @@ function talentHandler.LearnAffinityTalent(player, slotId, choiceSpell)
+         saveSpell(player, class, spec, spellId, affinityId)
+     end
+     for _, spellId in ipairs(remove) do removeSpell(player, class, spec, spellId) end
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -734,6 +776,7 @@ function talentHandler.UnlearnAffinityTalent(player, slotId)
+         end
+     end
+     pruneTrees(player, class, spec)
++    grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+@@ -745,9 +788,8 @@ local function showWindowPls(event, player, command)
+ end
+ 
+ function talentHandler.SpecializationQuery(player)
+-	local name = player:GetName()
+ --player:SendBroadcastMessage("sono qui dentro")
+-	local	queryspells = CharDBQuery("SELECT Player, Class, Specialization, SpellKnown FROM aaa_custom_specs_backup WHERE Player = '" ..name.."';" )
++	local queryspells = CharDBQuery(string.format("SELECT 0, 0, Specialization, SpellKnown FROM aa_character_talents WHERE guid = %d", player:GetGUIDLow()))
+ 	if queryspells then
+ 	--player:SendBroadcastMessage("|cff00ff00[ci son ospells]|r |cffffffff")
+ 		--ripeto la funzione fino a che non ho finito le righe
+@@ -767,3 +809,15 @@ Talents.LoadCache()
+ Tabs.LoadCache()
+ 
+ RegisterPlayerEvent(42, showWindowPls)
++
++local function onLoginOrLevel(_, player)
++    grantBaseline(player)
++end
++
++local function onCharacterDelete(_, guid)
++    CharDBQuery(string.format("DELETE FROM aa_character_talents WHERE guid = %d", guid))
++end
++
++RegisterPlayerEvent(2, onCharacterDelete)  -- so a reused GUID can't inherit talents
++RegisterPlayerEvent(3, onLoginOrLevel)     -- login
++RegisterPlayerEvent(13, onLoginOrLevel)    -- level change

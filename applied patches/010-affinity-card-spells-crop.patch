@@ -1,0 +1,70 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index f1130ad..2d30100 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -429,7 +429,10 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 			background:SetAllPoints(card)
+ 			if affinity.background and affinity.background ~= "" then
+ 				background:SetTexture(affinity.background)
+-				background:SetTexCoord(0.54, 0.79, 0, 0.76) -- same crop as the spec cards
++				-- same cropping rules as the specialization cards
++				local right = affinity.backgroundContentRight or 0.79
++				local left = math.max(0, right - (affinity.backgroundVisibleWidth or 0.25))
++				background:SetTexCoord(left, right, 0, affinity.backgroundContentBottom or 0.76)
+ 			else
+ 				background:SetTexture(0.12, 0.12, 0.16, 1)
+ 			end
+@@ -462,6 +465,29 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
+ 			description:SetWidth(width - 30*scale)
+ 			description:SetText(affinity.description or "")
+ 
++			-- up to three sample spells above the button, greyed out until learned
++			local samples = {}
++			for _, spellId in ipairs(affinity.spells or {}) do
++				if spellId > 0 then table.insert(samples, spellId) end
++			end
++			for index, spellId in ipairs(samples) do
++				local sample = CreateFrame("Button", nil, card)
++				sample:SetSize(64*scale, 64*scale)
++				sample:SetPoint("BOTTOM", card, "BOTTOM", (index - 1 - (#samples - 1) / 2) * 72*scale, 85*scale)
++				local sampleIcon = sample:CreateTexture(nil, "ARTWORK")
++				sampleIcon:SetAllPoints(sample)
++				local _, _, texture = GetSpellInfo(spellId)
++				sampleIcon:SetTexture(texture)
++				sample:SetScript("OnEnter", function(self)
++					if not GetSpellInfo(spellId) then return end
++					GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
++					GameTooltip:SetHyperlink("spell:"..spellId)
++					GameTooltip:Show()
++				end)
++				sample:SetScript("OnLeave", function() GameTooltip:Hide() end)
++				sample:SetScript("OnUpdate", function() sampleIcon:SetDesaturated(not IsSpellKnown(spellId)) end)
++			end
++
+ 			local action = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
+ 			action:SetSize(230*scale, 42*scale)
+ 			action:SetPoint("BOTTOM", card, "BOTTOM", 0, 20*scale)
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index d2cf1a4..24477ba 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -542,7 +542,7 @@ end
+ 
+ local function getAffinities(class)
+     local list = {}
+-    local query = CharDBQuery("SELECT ID, Name, AffinitySpell, Icon, Background, Description, MinimumLevel FROM aa_affinity WHERE Class = '"..class.."' ORDER BY SortOrder, ID")
++    local query = CharDBQuery("SELECT ID, Name, AffinitySpell, Icon, Background, Description, MinimumLevel, Spell1, Spell2, Spell3, BackgroundContentRight, BackgroundContentBottom, BackgroundVisibleWidth FROM aa_affinity WHERE Class = '"..class.."' ORDER BY SortOrder, ID")
+     if query then
+         repeat
+             table.insert(list, {
+@@ -553,6 +553,10 @@ local function getAffinities(class)
+                 background = query:GetString(4),
+                 description = query:GetString(5),
+                 minLevel = query:GetUInt32(6),
++                spells = { query:GetUInt32(7), query:GetUInt32(8), query:GetUInt32(9) },
++                backgroundContentRight = query:GetFloat(10),
++                backgroundContentBottom = query:GetFloat(11),
++                backgroundVisibleWidth = query:GetFloat(12),
+             })
+         until not query:NextRow()
+     end

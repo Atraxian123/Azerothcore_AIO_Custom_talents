@@ -429,7 +429,10 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			background:SetAllPoints(card)
 			if affinity.background and affinity.background ~= "" then
 				background:SetTexture(affinity.background)
-				background:SetTexCoord(0.54, 0.79, 0, 0.76) -- same crop as the spec cards
+				-- same cropping rules as the specialization cards
+				local right = affinity.backgroundContentRight or 0.79
+				local left = math.max(0, right - (affinity.backgroundVisibleWidth or 0.25))
+				background:SetTexCoord(left, right, 0, affinity.backgroundContentBottom or 0.76)
 			else
 				background:SetTexture(0.12, 0.12, 0.16, 1)
 			end
@@ -461,6 +464,29 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			description:SetPoint("TOP", name, "BOTTOM", 0, -25*scale)
 			description:SetWidth(width - 30*scale)
 			description:SetText(affinity.description or "")
+
+			-- up to three sample spells above the button, greyed out until learned
+			local samples = {}
+			for _, spellId in ipairs(affinity.spells or {}) do
+				if spellId > 0 then table.insert(samples, spellId) end
+			end
+			for index, spellId in ipairs(samples) do
+				local sample = CreateFrame("Button", nil, card)
+				sample:SetSize(64*scale, 64*scale)
+				sample:SetPoint("BOTTOM", card, "BOTTOM", (index - 1 - (#samples - 1) / 2) * 72*scale, 85*scale)
+				local sampleIcon = sample:CreateTexture(nil, "ARTWORK")
+				sampleIcon:SetAllPoints(sample)
+				local _, _, texture = GetSpellInfo(spellId)
+				sampleIcon:SetTexture(texture)
+				sample:SetScript("OnEnter", function(self)
+					if not GetSpellInfo(spellId) then return end
+					GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+					GameTooltip:SetHyperlink("spell:"..spellId)
+					GameTooltip:Show()
+				end)
+				sample:SetScript("OnLeave", function() GameTooltip:Hide() end)
+				sample:SetScript("OnUpdate", function() sampleIcon:SetDesaturated(not IsSpellKnown(spellId)) end)
+			end
 
 			local action = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
 			action:SetSize(230*scale, 42*scale)
@@ -2099,19 +2125,6 @@ function initialization2()
 
 		button:SetScript("OnUpdate", function(self, elapsed, ...)	
 
-		if TT == "BS" then
-			if learnable == true then
-				if IsSpellKnown(id) == false then
-					AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
-				else
-					self.active = true
-				end
-			end
-		end
-		
---		if TT == "Other" then
---		end
-		
 			self.active = false
 			isActive = IsSpellKnown(id)
 			if buttontype == "rank" then
@@ -2354,7 +2367,7 @@ function initialization2()
 					end
 				end
 			end		
-			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and self.active == true and learnable == false then
+			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and self.active == true and learnable == false then
 				AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
 				if buttontype == "rank" or buttontype == "choice" then
 					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
@@ -2408,7 +2421,7 @@ function initialization2()
 --					end	
 				end
 			elseif  self.active == false and learnable == false then
-				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and (buttontype == "rank" or buttontype == "choice") then
+				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and (buttontype == "rank" or buttontype == "choice") then
 					if id2 > 0 and IsSpellKnown(id2) then
 						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
 					end
