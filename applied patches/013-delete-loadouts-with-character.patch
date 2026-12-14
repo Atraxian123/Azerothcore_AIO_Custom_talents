@@ -1,0 +1,13 @@
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index 9609c2f..1b8d00c 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -992,6 +992,8 @@ end
+ 
+ local function onCharacterDelete(_, guid)
+     CharDBQuery(string.format("DELETE FROM aa_character_talents WHERE guid = %d", guid))
++    CharDBQuery(string.format("DELETE FROM aa_character_loadouts WHERE guid = %d", guid))
++    CharDBQuery(string.format("DELETE FROM aa_character_actionbars WHERE guid = %d", guid))
+ end
+ 
+ RegisterPlayerEvent(2, onCharacterDelete)  -- so a reused GUID can't inherit talents

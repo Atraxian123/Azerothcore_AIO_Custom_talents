@@ -228,6 +228,474 @@ local TalentualActivated = 1
 
 
 -------------------------------
+-- [Staged changes]
+-------------------------------
+-- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
+-- so the whole window (ranks, gates, points, affinity) previews it without other changes.
+local RealIsSpellKnown = IsSpellKnown
+local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
+
+local function IsSpellKnown(id)
+	if staged and (staged[id] or managed[id]) then return staged[id] == true end
+	return RealIsSpellKnown(id)
+end
+
+local function SpellsOf(slot)
+	return { slot.id, slot.id2, slot.id3, slot.id4, slot.id5 }
+end
+
+local function CurrentSpec()
+	for _, tab in ipairs(customTalentual.tabInfo or {}) do
+		if RealIsSpellKnown(tab.SpecSpell) then return tab.id end
+	end
+	return 0
+end
+
+local function RebuildManaged()
+	managed = {}
+	local function add(slots)
+		for _, slot in ipairs(slots or {}) do
+			if slot.TT ~= "BS" then
+				for _, id in ipairs(SpellsOf(slot)) do
+					if id and id > 0 then managed[id] = true end
+				end
+			end
+		end
+	end
+	local spec = CurrentSpec()
+	add(customTalentual.talentualSpells[spec])
+	for key, slots in pairs(customTalentual.affinityTrees or {}) do
+		if key:match(":"..spec.."$") then add(slots) end
+	end
+	for _, affinity in ipairs(customTalentual.affinities or {}) do managed[affinity.spell] = true end
+end
+
+local function CurrentBuild()
+	RebuildManaged()
+	local build = {}
+	for id in pairs(managed) do
+		if IsSpellKnown(id) then build[id] = true end
+	end
+	for id in pairs(staged or {}) do build[id] = true end
+	return build
+end
+
+local function Copy(set)
+	local result = {}
+	for key, value in pairs(set) do result[key] = value end
+	return result
+end
+
+-- Starts (or continues) a pending build; changes made in the same frame undo together.
+local function BeginChange()
+	RebuildManaged()
+	if lastStage ~= GetTime() then
+		lastStage = GetTime()
+		table.insert(history, staged and Copy(staged) or false)
+	end
+	staged = staged or CurrentBuild()
+	needsPrune = true
+end
+
+local function ClearSlot(slot)
+	for _, id in ipairs(SpellsOf(slot)) do
+		if id then staged[id] = nil end
+	end
+end
+
+local function Stage(action, a, b)
+	BeginChange()
+	if action == "learn" then
+		staged[a] = true
+	elseif action == "unlearn" then
+		staged[a] = nil
+	elseif action == "swap" then
+		staged[a], staged[b] = true, nil
+	elseif action == "affinityLearn" then
+		local spells = SpellsOf(a)
+		if a.TalentType == "rank" then
+			local rank = 0
+			for i, id in ipairs(spells) do
+				if staged[id] then rank = i end
+			end
+			if spells[rank + 1] and spells[rank + 1] > 0 then
+				ClearSlot(a)
+				staged[spells[rank + 1]] = true
+			end
+		elseif a.TalentType == "choice" then
+			ClearSlot(a)
+			staged[b] = true
+		else
+			for _, id in ipairs(spells) do
+				if id > 0 then staged[id] = true end
+			end
+		end
+	elseif action == "affinityRemove" then
+		local spells, rank = SpellsOf(a), 0
+		for i, id in ipairs(spells) do
+			if staged[id] then rank = i end
+		end
+		ClearSlot(a)
+		if a.TalentType == "rank" and rank > 1 then staged[spells[rank - 1]] = true end
+	elseif action == "affinity" then
+		for _, slots in pairs(customTalentual.affinityTrees) do
+			for _, slot in ipairs(slots) do ClearSlot(slot) end
+		end
+		for _, affinity in ipairs(customTalentual.affinities) do staged[affinity.spell] = nil end
+		if a then staged[a] = true end
+	end
+end
+
+local function Cost(slot)
+	local cost = 0
+	for i, id in ipairs(SpellsOf(slot)) do
+		if id and id > 0 and IsSpellKnown(id) then
+			if slot.TalentType ~= "rank" then return 1 end
+			cost = i
+		end
+	end
+	return cost
+end
+
+-- Drops pending talents whose row gate or prerequisites are no longer met.
+local function Prune()
+	local spec, affinityTree = CurrentSpec(), {}
+	for _, affinity in ipairs(customTalentual.affinities) do
+		if IsSpellKnown(affinity.spell) then
+			affinityTree = customTalentual.affinityTrees[affinity.id..":"..spec]
+			if not affinityTree then return end -- try again once the tree has arrived
+		end
+	end
+	needsPrune = false
+	local function prune(list, treeType, bonus)
+		local changed = false
+		for _, slot in ipairs(list) do
+			if slot.TT == treeType and Cost(slot) > 0 then
+				local points = bonus
+				for _, other in ipairs(list) do
+					if other.TT == treeType and other.MinReqTal < slot.MinReqTal then points = points + Cost(other) end
+				end
+				local required, known = 0, 0
+				for i = 1, 9 do
+					local talent = customTalentual.talentualAllSpells[slot["RSp"..i]]
+					if (slot["RSp"..i] or 0) > 0 then
+						required = required + 1
+						for _, id in ipairs(talent and SpellsOf(talent) or {}) do
+							if id and id > 0 and IsSpellKnown(id) then known = known + 1 break end
+						end
+					end
+				end
+				if points < slot.MinReqTal or (required > 0 and known < slot.MinReqSpe) then
+					ClearSlot(slot)
+					changed = true
+				end
+			end
+		end
+		return changed
+	end
+	local tree = customTalentual.talentualSpells[spec] or {}
+	repeat
+		local points = 0
+		for _, slot in ipairs(affinityTree) do points = points + Cost(slot) end
+		local a, b, c = prune(affinityTree, "affinity", 0), prune(tree, "class", 0), prune(tree, "spec", points)
+	until not (a or b or c)
+end
+
+local function Discard()
+	staged, history, pendingBars, needsPrune = nil, {}, nil, false
+end
+
+-------------------------------
+-- [Action bars]
+-------------------------------
+local BAR_SLOTS = 120
+
+local function CaptureBars()
+	local lines = {}
+	for slot = 1, BAR_SLOTS do
+		local kind, id, subType, spellId = GetActionInfo(slot)
+		local value
+		if kind == "spell" then value = spellId and GetSpellInfo(spellId)
+		elseif kind == "item" then value = id
+		elseif kind == "macro" then value = GetMacroInfo(id)
+		elseif kind == "equipmentset" then value = id
+		elseif kind == "companion" then
+			local _, _, companionSpell = GetCompanionInfo(subType, id)
+			value = companionSpell and (subType..":"..companionSpell)
+		end
+		if value then lines[#lines + 1] = slot.."\t"..kind.."\t"..value end
+	end
+	return table.concat(lines, "\n")
+end
+
+local function RestoreBars(data)
+	if InCombatLockdown() then return end
+	local book = {}
+	for tab = 1, MAX_SKILLLINE_TABS do
+		local _, _, offset, count = GetSpellTabInfo(tab)
+		for index = (offset or 0) + 1, (offset or 0) + (count or 0) do
+			book[GetSpellName(index, BOOKTYPE_SPELL)] = index -- the highest rank comes last
+		end
+	end
+	local wanted = {}
+	for slot, kind, value in data:gmatch("(%d+)\t(%a+)\t([^\n]+)") do
+		wanted[tonumber(slot)] = { kind, value }
+	end
+	ClearCursor()
+	for slot = 1, BAR_SLOTS do
+		if HasAction(slot) then PickupAction(slot) ClearCursor() end
+		local entry = wanted[slot]
+		if entry then
+			local kind, value = entry[1], entry[2]
+			if kind == "spell" and book[value] then PickupSpell(book[value], BOOKTYPE_SPELL)
+			elseif kind == "item" then PickupItem(tonumber(value))
+			elseif kind == "macro" and GetMacroIndexByName(value) > 0 then PickupMacro(value)
+			elseif kind == "equipmentset" then PickupEquipmentSetByName(value)
+			elseif kind == "companion" then
+				local subType, spellId = value:match("(%a+):(%d+)")
+				for i = 1, GetNumCompanions(subType) do
+					local _, _, companionSpell = GetCompanionInfo(subType, i)
+					if companionSpell == tonumber(spellId) then PickupCompanion(subType, i) end
+				end
+			end
+			if GetCursorInfo() then PlaceAction(slot) end
+			ClearCursor()
+		end
+	end
+end
+
+-- Bars are restored only once the spells they need have arrived (or after 5 seconds).
+local waiter = CreateFrame("Frame")
+waiter:Hide()
+waiter:SetScript("OnUpdate", function(self, elapsed)
+	self.time = self.time + elapsed
+	local ready = self.time >= 0.5
+	for _, id in ipairs(self.spells) do ready = ready and RealIsSpellKnown(id) end
+	if ready or self.time > 5 then
+		self:Hide()
+		RestoreBars(self.bars)
+	end
+end)
+
+local function RestoreWhenReady(bars, spells)
+	waiter.bars, waiter.spells, waiter.time = bars, spells, 0
+	waiter:Show()
+end
+
+function talentHandler.RestoreBars(player, bars, spells)
+	RestoreWhenReady(bars, spells or {})
+end
+
+local applying
+function talentHandler.BuildResult(player, ok)
+	if ok and applying then
+		if applying.bars then RestoreWhenReady(applying.bars, applying.spells) end
+		Discard()
+	end
+	applying = nil
+end
+
+local function Apply()
+	if not staged then return end
+	if UnitAffectingCombat("player") then
+		print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
+		return
+	end
+	local spells = {}
+	for id in pairs(staged) do spells[#spells + 1] = id end
+	applying = { spells = spells, bars = pendingBars }
+	AIO.Handle("TALENT_SERVER", "ApplyBuild", spells)
+end
+
+-------------------------------
+-- [Loadouts and the Apply bar]
+-------------------------------
+local loadouts, loadoutSpec, RefreshList = {}, 0, nil
+
+function talentHandler.InitializeLoadouts(player, spec, list)
+	loadouts, loadoutSpec = list or {}, spec
+	if RefreshList then RefreshList() end
+end
+
+local function LoadBuild(loadout)
+	BeginChange()
+	staged = {}
+	for id in loadout.talents:gmatch("%d+") do staged[tonumber(id)] = true end
+	needsPrune = false
+	pendingBars = loadout.bars
+	for _, affinity in ipairs(customTalentual.affinities) do
+		if staged[affinity.spell] and not customTalentual.affinityTrees[affinity.id..":"..CurrentSpec()] then
+			AIO.Handle("TALENT_SERVER", "LoadAffinityTree", affinity.id)
+		end
+	end
+end
+
+local function SaveBuild(slot, name)
+	local ids = {}
+	for id in pairs(CurrentBuild()) do ids[#ids + 1] = id end
+	AIO.Handle("TALENT_SERVER", "SaveLoadout", slot, name, table.concat(ids, ","), pendingBars or CaptureBars())
+end
+
+StaticPopupDialogs["TALENTUAL_LOADOUT_NAME"] = {
+	text = "Name this loadout",
+	button1 = "Save",
+	button2 = "Cancel",
+	hasEditBox = true,
+	maxLetters = 32,
+	OnShow = function(self, data)
+		self.editBox:SetText(data and data.name or "")
+	end,
+	OnAccept = function(self, data)
+		local name = self.editBox:GetText()
+		if name ~= "" then SaveBuild(data.slot, name) end
+	end,
+	EditBoxOnEnterPressed = function(self)
+		local popup = self:GetParent()
+		StaticPopupDialogs["TALENTUAL_LOADOUT_NAME"].OnAccept(popup, popup.data)
+		popup:Hide()
+	end,
+	timeout = 0,
+	whileDead = true,
+	hideOnEscape = true,
+	preferredIndex = 3,
+}
+
+local function CreateBuildUI(mainFrame, categoryList)
+	local scale = TotalUIScaling
+	local function button(parent, text, width)
+		local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+		b:SetSize(width*scale, 32*scale)
+		b:SetText(text)
+		return b
+	end
+
+	local bar = CreateFrame("Frame", nil, mainFrame)
+	bar:SetSize(700*scale, 32*scale)
+	bar:SetPoint("BOTTOM", mainFrame, "BOTTOM", 0, 20*scale)
+	bar:SetFrameStrata("HIGH")
+	local apply, undo, discard = button(bar, "Apply", 140), button(bar, "Undo", 100), button(bar, "Discard", 100)
+	local save, load = button(bar, "Save loadout", 160), button(bar, "Loadouts", 140)
+	local x = 0
+	for _, b in ipairs({ apply, undo, discard, save, load }) do
+		b:SetPoint("LEFT", bar, "LEFT", x, 0)
+		x = x + b:GetWidth() + 10*scale
+	end
+
+	local window = CreateFrame("Frame", "TalentualLoadoutWindow", mainFrame)
+	window:SetSize(420*scale, 460*scale)
+	window:SetPoint("BOTTOM", bar, "TOP", 0, 10*scale)
+	window:SetFrameStrata("DIALOG")
+	window:EnableMouse(true)
+	window:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16,
+		insets = { left = 4, right = 4, top = 4, bottom = 4 } })
+	window:SetBackdropColor(0, 0, 0, 0.95)
+	window:Hide()
+	local close = CreateFrame("Button", nil, window, "UIPanelCloseButton")
+	close:SetPoint("TOPRIGHT", window, "TOPRIGHT")
+	local title = window:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	title:SetPoint("TOP", window, "TOP", 0, -10)
+
+	local scroll = CreateFrame("ScrollFrame", "TalentualLoadoutScroll", window, "UIPanelScrollFrameTemplate")
+	scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 10, -34)
+	scroll:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -30, 10)
+	local content = CreateFrame("Frame", nil, scroll)
+	content:SetSize(370*scale, 10)
+	scroll:SetScrollChild(content)
+
+	local rows, mode = {}, "load"
+	local function Row(index)
+		if not rows[index] then
+			local row = CreateFrame("Frame", nil, content)
+			row:SetSize(370*scale, 36*scale)
+			row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -(index - 1)*38*scale)
+			row.pick = button(row, "", 270)
+			row.pick:SetPoint("LEFT", row, "LEFT")
+			row.delete = button(row, "Delete", 90)
+			row.delete:SetPoint("LEFT", row.pick, "RIGHT", 6*scale, 0)
+			rows[index] = row
+		end
+		rows[index]:Show()
+		return rows[index]
+	end
+
+	RefreshList = function()
+		title:SetText(mode == "save" and "Save into which slot?" or "Load a loadout")
+		for _, row in ipairs(rows) do row:Hide() end
+		local count = 0
+		for _, loadout in ipairs(loadouts) do
+			count = count + 1
+			local row = Row(count)
+			row.pick:SetText(loadout.slot..". "..loadout.name)
+			row.pick:SetScript("OnClick", function()
+				window:Hide()
+				if mode == "save" then
+					StaticPopup_Show("TALENTUAL_LOADOUT_NAME", nil, nil, { slot = loadout.slot, name = loadout.name })
+				else
+					LoadBuild(loadout)
+				end
+			end)
+			row.delete:SetScript("OnClick", function() AIO.Handle("TALENT_SERVER", "DeleteLoadout", loadout.slot) end)
+			row.delete:Show()
+		end
+		if mode == "save" then
+			local row = Row(count + 1)
+			count = count + 1
+			row.pick:SetText("+ New slot")
+			row.pick:SetScript("OnClick", function()
+				window:Hide()
+				StaticPopup_Show("TALENTUAL_LOADOUT_NAME", nil, nil, { slot = 0 })
+			end)
+			row.delete:Hide()
+		end
+		content:SetHeight(math.max(count*38*scale, 10))
+	end
+
+	local function Open(newMode)
+		mode = newMode
+		RefreshList()
+		window:Show()
+		AIO.Handle("TALENT_SERVER", "LoadLoadouts")
+	end
+	apply:SetScript("OnClick", Apply)
+	undo:SetScript("OnClick", function()
+		if #history == 0 then return end
+		staged = table.remove(history) or nil
+		lastStage = nil
+		if not staged then Discard() end
+	end)
+	discard:SetScript("OnClick", Discard)
+	save:SetScript("OnClick", function() Open("save") end)
+	load:SetScript("OnClick", function() Open("load") end)
+
+	local spec
+	local driver = CreateFrame("Frame", nil, mainFrame)
+	driver:SetScript("OnUpdate", function()
+		local current = CurrentSpec()
+		if current ~= spec then
+			spec = current
+			Discard()
+			window:Hide()
+		end
+		if staged then
+			RebuildManaged()
+			if needsPrune then Prune() end
+		end
+		if categoryList:IsShown() or current == 0 then
+			bar:Hide()
+			window:Hide()
+			return
+		end
+		bar:Show()
+		for _, b in ipairs({ apply, discard }) do
+			if staged then b:Enable() else b:Disable() end
+		end
+		if #history > 0 then undo:Enable() else undo:Disable() end
+		apply:SetText(staged and "Apply changes" or "Apply")
+	end)
+end
+
+-------------------------------
 -- [Affinity button and selection window]
 -------------------------------
 customTalentual.affinities = {}
@@ -349,7 +817,11 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 			print("|cff00ff00[World]|r |cffff0000You can't change affinity while in combat!")
 			return
 		end
-		AIO.Handle("TALENT_SERVER", message, ...)
+		local chosen
+		for _, affinity in ipairs(customTalentual.affinities) do
+			if message == "ChooseAffinity" and affinity.id == ... then chosen = affinity.spell end
+		end
+		Stage("affinity", chosen)
 		panel:Hide()
 	end
 
@@ -1265,7 +1737,7 @@ function initialization2()
 					local oldActive = activeNow
 					if oldActive == 0 then oldActive = 1 end
 					AIO.Handle("TALENT_SERVER", "ChangeSpecialization", playerClassName, oldActive, tab.id,
-						customTalentual.tabInfo[oldActive].SpecSpell, tab.SpecSpell, player)
+						customTalentual.tabInfo[oldActive].SpecSpell, tab.SpecSpell, player, CaptureBars())
 					delayFunction(0.05, function()
 						ActiveSpec = GetActiveSpec()
 						RefreshSpecLayout()
@@ -1971,11 +2443,11 @@ function initialization2()
 						if IsSpellKnown(chosen) then return end
 						local other = chosen == id and id2 or id
 						if affinitySlot then
-							AIO.Handle("TALENT_SERVER", "LearnAffinityTalent", affinitySlot.slotId, chosen)
+							Stage("affinityLearn", affinitySlot, chosen)
 						elseif IsSpellKnown(other) then
-							AIO.Handle("TALENT_SERVER", "talentualSwapChoice", chosen, other, UnitName("player"), catId, playerClassName)
+							Stage("swap", chosen, other)
 						else
-							AIO.Handle("TALENT_SERVER", "talentualActivate", chosen, UnitName("player"), catId, playerClassName)
+							Stage("learn", chosen)
 						end
 					end)
 				end
@@ -1989,9 +2461,9 @@ function initialization2()
 					if buttontype == "choice" then
 						choice = IsSpellKnown(id) and id2 or id
 					end
-					AIO.Handle("TALENT_SERVER", "LearnAffinityTalent", affinitySlot.slotId, choice)
+					Stage("affinityLearn", affinitySlot, choice)
 				elseif tostring(button) == "RightButton" and SlotCost(affinitySlot) > 0 then
-					AIO.Handle("TALENT_SERVER", "UnlearnAffinityTalent", affinitySlot.slotId)
+					Stage("affinityRemove", affinitySlot)
 				end
 				delayFunction(0.05, function()
 					if self:IsMouseOver() then self:GetScript("OnEnter")(self) end
@@ -2007,45 +2479,45 @@ function initialization2()
 							-- Activate the talentual spell and set the active flag to true
 						if buttontype == "rank" then
 							if IsSpellKnown(id) then
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id2, UnitName("player"), catId, playerClassName)
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+								Stage("learn", id2)
+								Stage("unlearn", id)
 							elseif id3 > 0 and IsSpellKnown(id2) then
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id3, UnitName("player"), catId, playerClassName)
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)							
+								Stage("learn", id3)
+								Stage("unlearn", id2)							
 							elseif id4 > 0 and IsSpellKnown(id3) then
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id4, UnitName("player"), catId, playerClassName)
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)							
+								Stage("learn", id4)
+								Stage("unlearn", id3)							
 							elseif id5 > 0 and IsSpellKnown(id4) then
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id5, UnitName("player"), catId, playerClassName)
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)							
+								Stage("learn", id5)
+								Stage("unlearn", id4)							
 							else
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
+								Stage("learn", id)
 							end
 						elseif TT == "BS" then 
 						elseif buttontype == "spell" or buttontype == "passive" then
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
+							Stage("learn", id)
 							if id2 > 0 then
-								AIO.Handle("TALENT_SERVER", "talentualActivate", id2, UnitName("player"), catId, playerClassName)
+								Stage("learn", id2)
 								if id3 > 0 then
-									AIO.Handle("TALENT_SERVER", "talentualActivate", id3, UnitName("player"), catId, playerClassName)
+									Stage("learn", id3)
 									if id4 > 0 then
-										AIO.Handle("TALENT_SERVER", "talentualActivate", id4, UnitName("player"), catId, playerClassName)
+										Stage("learn", id4)
 										if id5 > 0 then
-											AIO.Handle("TALENT_SERVER", "talentualActivate", id5, UnitName("player"), catId, playerClassName)
+											Stage("learn", id5)
 										end
 									end
 								end
 							end
 						else
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
+							Stage("learn", id)
 						end
 						self.active = true
 					else
 						if buttontype == "choice" then
 							if IsSpellKnown(id) then
-								AIO.Handle("TALENT_SERVER", "talentualSwapChoice", id2, id, UnitName("player"), catId, playerClassName)
+								Stage("swap", id2, id)
 							elseif IsSpellKnown(id2) then
-								AIO.Handle("TALENT_SERVER", "talentualSwapChoice", id, id2, UnitName("player"), catId, playerClassName)
+								Stage("swap", id, id2)
 							end
 						end
 					end
@@ -2055,64 +2527,64 @@ function initialization2()
 								-- Deactivate the current talentual spell and set the active flag to false
 					if buttontype == "rank" then		
 						if IsSpellKnown(id2) then
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+							Stage("learn", id)
+							Stage("unlearn", id2)
 						end
 						if id3 > 0 and IsSpellKnown(id3) then
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id2, UnitName("player"), catId, playerClassName)
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)					
+							Stage("learn", id2)
+							Stage("unlearn", id3)					
 						end
 						if id4 > 0 and  IsSpellKnown(id4) then
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id3, UnitName("player"), catId, playerClassName)
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)					
+							Stage("learn", id3)
+							Stage("unlearn", id4)					
 						end	
 						if id5 > 0 and  IsSpellKnown(id5) then
-							AIO.Handle("TALENT_SERVER", "talentualActivate", id4, UnitName("player"), catId, playerClassName)
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id5, UnitName("player"), catId, playerClassName)					
+							Stage("learn", id4)
+							Stage("unlearn", id5)					
 						end					
 					elseif TT == "BS" then
 					elseif buttontype == "spell" or buttontype == "passive" then
 						if IsSpellKnown(id) then
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+							Stage("unlearn", id)
 						end
 						if id2 > 0 and IsSpellKnown(id2) then
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+							Stage("unlearn", id2)
 							if id3 > 0 and IsSpellKnown(id3) then
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)
+								Stage("unlearn", id3)
 								if id4 > 0 and IsSpellKnown(id4) then
-									AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)
+									Stage("unlearn", id4)
 									if id5 > 0 and IsSpellKnown(id5) then
-										AIO.Handle("TALENT_SERVER", "talentualDeactivate", id5, UnitName("player"), catId, playerClassName)
+										Stage("unlearn", id5)
 									end
 								end
 							end
 						end
 					else
 						if IsSpellKnown(id) then
-							AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+							Stage("unlearn", id)
 						end
 						if id2 > 0 then
 							if IsSpellKnown(id2) then
-								AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+								Stage("unlearn", id2)
 							end
 						end
 					end
 					self.active = false
 				else
 					if buttontype == "rank" and IsSpellKnown(id) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id)
 					end
 					if id2 > 0 and IsSpellKnown(id2) then
-						AIO.Handle("TALENT_SERVER", "talentualActivate", id, UnitName("player"), catId, playerClassName)
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+						Stage("learn", id)
+						Stage("unlearn", id2)
 					end
 					if id3 > 0 and IsSpellKnown(id3) then
-						AIO.Handle("TALENT_SERVER", "talentualActivate", id2, UnitName("player"), catId, playerClassName)
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)					
+						Stage("learn", id2)
+						Stage("unlearn", id3)					
 					end
 					if id4 > 0 and  IsSpellKnown(id4) then
-						AIO.Handle("TALENT_SERVER", "talentualActivate", id3, UnitName("player"), catId, playerClassName)
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)					
+						Stage("learn", id3)
+						Stage("unlearn", id4)					
 					end				
 				end
 
@@ -2367,18 +2839,18 @@ function initialization2()
 					end
 				end
 			end		
-			if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and self.active == true and learnable == false then
-				AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+			if false and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and self.active == true and learnable == false then
+				Stage("unlearn", id)
 				if buttontype == "rank" or buttontype == "choice" then
-					AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+					Stage("unlearn", id2)
 					if id3 > 0 and IsSpellKnown(id3) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id3)
 					end
 					if id4 > 0 and IsSpellKnown(id4)  then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id4)
 					end
 					if id5 > 0  and IsSpellKnown(id5) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id5, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id5)
 					end				
 				end
 				self.active = false
@@ -2421,21 +2893,21 @@ function initialization2()
 --					end	
 				end
 			elseif  self.active == false and learnable == false then
-				if not suppressAutoForget and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and (buttontype == "rank" or buttontype == "choice") then
+				if false and TT ~= "spec" and TT ~= "affinity" and TT ~= "BS" and (buttontype == "rank" or buttontype == "choice") then
 					if id2 > 0 and IsSpellKnown(id2) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id2, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id2)
 					end
 					if id > 0 and IsSpellKnown(id) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id)
 					end
 					if id3 > 0 and IsSpellKnown(id3) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id3, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id3)
 					end
 					if id4 > 0 and IsSpellKnown(id4)  then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id4, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id4)
 					end
 					if id5 > 0  and IsSpellKnown(id5) then
-						AIO.Handle("TALENT_SERVER", "talentualDeactivate", id5, UnitName("player"), catId, playerClassName)
+						Stage("unlearn", id5)
 					end				
 				end		
 			end
@@ -3182,6 +3654,7 @@ function initialization2()
 --	end
 
 	CreateAffinityUI(mainFrame, categoryList, itemList)
+	CreateBuildUI(mainFrame, categoryList)
 
 	function customTalentual.BuildAffinityButtons(parent, slots)
 		for i, item in ipairs(slots) do

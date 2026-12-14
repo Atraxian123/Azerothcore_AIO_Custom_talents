@@ -529,7 +529,45 @@ function talentHandler.LoadAllTalents(player)
 	end
 end
 
-function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
+-- Staged builds, loadouts and action bars --------------------------------------------------
+local function say(player, text)
+    player:SendBroadcastMessage("|cff00ff00[World]|r "..text)
+end
+
+-- Client strings are stored as hex literals, so they can't break out of the SQL.
+local function quoted(text)
+    return "X'"..text:gsub(".", function(c) return string.format("%02X", c:byte()) end).."'"
+end
+
+local function isText(value, maxLength)
+    return type(value) == "string" and #value <= maxLength
+end
+
+local function storeBars(player, spec, bars)
+    if not isText(bars, 16000) then return end
+    CharDBQuery(string.format("REPLACE INTO aa_character_actionbars (guid, Specialization, ActionBars) VALUES (%d, %d, ", player:GetGUIDLow(), spec)..quoted(bars)..")")
+end
+
+local function savedSpells(player, spec)
+    local rows = {}
+    local q = CharDBQuery(string.format("SELECT SpellKnown, AffinityID FROM aa_character_talents WHERE guid = %d AND Specialization = %d", player:GetGUIDLow(), spec))
+    if q then
+        repeat
+            rows[#rows + 1] = { id = q:GetInt32(0), affinity = q:GetInt32(1) }
+        until not q:NextRow()
+    end
+    return rows
+end
+
+local function sendBars(player, spec)
+    local q = CharDBQuery(string.format("SELECT ActionBars FROM aa_character_actionbars WHERE guid = %d AND Specialization = %d", player:GetGUIDLow(), spec))
+    if not q then return end
+    local wait = {}
+    for _, row in ipairs(savedSpells(player, spec)) do wait[#wait + 1] = row.id end
+    AIO.Handle(player, "TALENT_CLIENT", "RestoreBars", q:GetString(0), wait)
+end
+
+function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate, _, _, _, bars)
     if player:IsInCombat() then
         player:SendBroadcastMessage("|cff00ff00[World]|r |cffff0000You can't change specialization while in combat !")
         return false
@@ -546,6 +584,7 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
         if player:HasSpell(spellId) then oldSpecs[spec] = true end
     end
     -- With no active specialization the client has always treated it as the first one.
+    for spec in pairs(oldSpecs) do storeBars(player, spec, bars) end -- before any spell is removed
     if next(oldSpecs) == nil then oldSpecs[1] = true end
 
     local saved = {}
@@ -573,6 +612,7 @@ function talentHandler.ChangeSpecialization(player, _, _, SpectToactivate)
     grantBaseline(player)
     player:SaveToDB()
     player:SendBroadcastMessage("|cff00ff00[World]|r |cffffffffSpecialization changed.")
+    sendBars(player, SpectToactivate)
 end
 
 -- Affinities ---------------------------------------------------------------------------
@@ -780,6 +820,142 @@ function talentHandler.UnlearnAffinityTalent(player, slotId)
     player:SaveToDB()
 end
 
+-- Validates the whole build first and changes nothing unless all of it is allowed.
+local function checkAndApply(player, spells)
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    if not spec or type(spells) ~= "table" then return "No active specialization." end
+
+    local build, count = {}, 0
+    for _, id in pairs(spells) do
+        count = count + 1
+        if count > 200 or not isId(id) then return "Invalid build." end
+        build[id] = true
+    end
+
+    local markers, chosen = {}, nil
+    for _, affinity in ipairs(getAffinities(class)) do
+        markers[affinity.spell] = affinity
+        if build[affinity.spell] then
+            if chosen then return "Only one affinity can be active." end
+            chosen = affinity
+        end
+    end
+    if chosen and not player:HasSpell(chosen.spell)
+        and (not allowedForSpec(chosen, spec) or player:GetLevel() < chosen.minLevel) then
+        return "That affinity isn't available."
+    end
+
+    local tree = specTree(class, spec)
+    local affinity = affinityTree(class, spec, chosen and chosen.id)
+    local managed, owner = {}, {}
+    for id in pairs(markers) do managed[id] = true end
+    for _, list in ipairs({ tree, affinity }) do
+        for _, s in ipairs(list) do
+            for _, id in ipairs(slotSpells(s)) do
+                if id > 0 and s.TT ~= "BS" then
+                    managed[id] = true
+                    owner[id] = list == affinity and chosen.id or 0
+                end
+            end
+        end
+    end
+    if chosen then owner[chosen.spell] = chosen.id end
+    for id in pairs(build) do
+        if not owner[id] then return "The build contains an unknown talent." end
+    end
+
+    -- the character as it would be after applying
+    local planned = {}
+    function planned:GetLevel() return player:GetLevel() end
+    function planned:HasSpell(id)
+        if managed[id] then return build[id] == true end
+        return player:HasSpell(id)
+    end
+
+    local talents = talentSpells()
+    local affinityPoints = spentPoints(planned, affinity, "affinity")
+    for _, list in ipairs({ tree, affinity }) do
+        for _, s in ipairs(list) do
+            if s.TT ~= "BS" and slotCost(planned, s) > 0 then
+                local picked = 0
+                for _, id in ipairs(slotSpells(s)) do
+                    if build[id] then picked = picked + 1 end
+                end
+                if (s.TalentType == "rank" or s.TalentType == "choice") and picked > 1 then
+                    return "Two options of one talent are selected."
+                end
+                if not requirementsMet(planned, s, list, s.TT == "spec" and affinityPoints or 0, talents) then
+                    return "A talent doesn't meet its requirements."
+                end
+            end
+        end
+    end
+    local level = player:GetLevel()
+    if spentPoints(planned, tree, "class") > pointPool(level, "class")
+        or spentPoints(planned, tree, "spec") + affinityPoints > pointPool(level, "spec") then
+        return "Not enough talent points."
+    end
+
+    -- remove only what this system taught, then learn what's missing
+    local previous = {}
+    for _, row in ipairs(savedSpells(player, spec)) do
+        previous[row.id] = true
+        if (managed[row.id] or row.affinity > 0) and not build[row.id] then
+            removeSpell(player, class, spec, row.id)
+        end
+    end
+    for id in pairs(build) do
+        if not player:HasSpell(id) then player:LearnSpell(id) end
+        if player:HasSpell(id) then saveSpell(player, class, spec, id, owner[id]) end
+    end
+    grantBaseline(player)
+    player:SaveToDB()
+end
+
+function talentHandler.ApplyBuild(player, spells)
+    local problem = "You can't change talents while in combat."
+    if not player:IsInCombat() then problem = checkAndApply(player, spells) end
+    if problem then say(player, "|cffff0000"..problem) end
+    AIO.Handle(player, "TALENT_CLIENT", "BuildResult", problem == nil)
+end
+
+local function sendLoadouts(player)
+    local spec = getActiveSpec(player, CLASS_NAMES[player:GetClass()])
+    local list = {}
+    local q = spec and CharDBQuery(string.format("SELECT Slot, Name, Talents, ActionBars FROM aa_character_loadouts WHERE guid = %d AND Specialization = %d ORDER BY Slot", player:GetGUIDLow(), spec))
+    if q then
+        repeat
+            list[#list + 1] = { slot = q:GetInt32(0), name = q:GetString(1), talents = q:GetString(2), bars = q:GetString(3) }
+        until not q:NextRow()
+    end
+    AIO.Handle(player, "TALENT_CLIENT", "InitializeLoadouts", spec or 0, list)
+end
+talentHandler.LoadLoadouts = sendLoadouts
+
+-- slot 0 creates a new loadout; any other slot is overwritten
+function talentHandler.SaveLoadout(player, slot, name, talents, bars)
+    local spec = getActiveSpec(player, CLASS_NAMES[player:GetClass()])
+    if not spec or not (slot == 0 or isId(slot)) or not isText(name, 64) or name == ""
+        or not isText(talents, 4000) or talents:find("[^%d,]") or not isText(bars, 16000) then
+        return false
+    end
+    if slot == 0 then
+        local q = CharDBQuery(string.format("SELECT Slot FROM aa_character_loadouts WHERE guid = %d AND Specialization = %d ORDER BY Slot DESC LIMIT 1", player:GetGUIDLow(), spec))
+        slot = q and q:GetInt32(0) + 1 or 1
+    end
+    CharDBQuery(string.format("REPLACE INTO aa_character_loadouts (guid, Specialization, Slot, Name, Talents, ActionBars) VALUES (%d, %d, %d, ", player:GetGUIDLow(), spec, slot)
+        ..quoted(name)..", "..quoted(talents)..", "..quoted(bars)..")")
+    sendLoadouts(player)
+end
+
+function talentHandler.DeleteLoadout(player, slot)
+    local spec = getActiveSpec(player, CLASS_NAMES[player:GetClass()])
+    if not spec or not isId(slot) then return false end
+    CharDBQuery(string.format("DELETE FROM aa_character_loadouts WHERE guid = %d AND Specialization = %d AND Slot = %d", player:GetGUIDLow(), spec, slot))
+    sendLoadouts(player)
+end
+
 local function showWindowPls(event, player, command)
     if (command == "rc") then
         AIO.Handle(player, "TALENT_CLIENT", "talentualOpenUI")
@@ -816,6 +992,8 @@ end
 
 local function onCharacterDelete(_, guid)
     CharDBQuery(string.format("DELETE FROM aa_character_talents WHERE guid = %d", guid))
+    CharDBQuery(string.format("DELETE FROM aa_character_loadouts WHERE guid = %d", guid))
+    CharDBQuery(string.format("DELETE FROM aa_character_actionbars WHERE guid = %d", guid))
 end
 
 RegisterPlayerEvent(2, onCharacterDelete)  -- so a reused GUID can't inherit talents
