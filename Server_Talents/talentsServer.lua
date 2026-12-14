@@ -127,10 +127,10 @@ end
 
 function talentHandler.LoadTalentPoints(player)
     local rows = {}
-    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
+    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints, Extra1, Extra2, Extra3 FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
     if q then
         repeat
-            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
+            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2), q:GetInt32(3), q:GetInt32(4), q:GetInt32(5) }
         until not q:NextRow()
     end
     AIO.Handle(player, "TALENT_CLIENT", "InitializeTalentPoints", rows)
@@ -829,8 +829,54 @@ function talentHandler.UnlearnAffinityTalent(player, slotId)
     player:SaveToDB()
 end
 
+-- Glyphs ----------------------------------------------------------------------------------
+-- A glyph is a passive spell placed in a socket (type*10 + position). Socket counts come from
+-- aa_talent_points.Extra1-3. Chosen glyphs are saved like talents, so spec switching carries them.
+local function getGlyphs(class)
+    local list, bySpell = {}, {}
+    local q = CharDBQuery("SELECT ID, Type, SpellID, MinimumLevel FROM aa_glyph WHERE Class = '"..class.."' ORDER BY Type, ID")
+    if q then
+        repeat
+            local glyph = { id = q:GetInt32(0), type = q:GetInt32(1), spell = q:GetInt32(2), minLevel = q:GetInt32(3) }
+            list[#list + 1] = glyph
+            bySpell[glyph.spell] = glyph
+        until not q:NextRow()
+    end
+    local specs = CharDBQuery("SELECT s.IDGlyph, s.Specialization FROM aa_glyph_spec s JOIN aa_glyph g ON g.ID = s.IDGlyph WHERE g.Class = '"..class.."'")
+    if specs then
+        repeat
+            for _, glyph in ipairs(list) do
+                if glyph.id == specs:GetInt32(0) then
+                    glyph.specs = glyph.specs or {}
+                    table.insert(glyph.specs, specs:GetInt32(1))
+                end
+            end
+        until not specs:NextRow()
+    end
+    return list, bySpell
+end
+
+local function socketCounts(class, level)
+    local q = CharDBQuery(string.format("SELECT Extra1, Extra2, Extra3 FROM aa_talent_points WHERE Class = '%s' AND Level <= %d ORDER BY Level DESC LIMIT 1", class, level))
+    if not q then return { 0, 0, 0 } end
+    return { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
+end
+
+function talentHandler.LoadGlyphs(player)
+    local class = CLASS_NAMES[player:GetClass()]
+    local spec = getActiveSpec(player, class)
+    local sockets = {}
+    local q = spec and CharDBQuery(string.format("SELECT SpellKnown, Socket FROM aa_character_talents WHERE guid = %d AND Specialization = %d AND Socket > 0", player:GetGUIDLow(), spec))
+    if q then
+        repeat
+            sockets[q:GetInt32(0)] = q:GetInt32(1)
+        until not q:NextRow()
+    end
+    AIO.Handle(player, "TALENT_CLIENT", "InitializeGlyphs", (getGlyphs(class)), sockets)
+end
+
 -- Validates the whole build first and changes nothing unless all of it is allowed.
-local function checkAndApply(player, spells)
+local function checkAndApply(player, spells, sockets)
     local class = CLASS_NAMES[player:GetClass()]
     local spec = getActiveSpec(player, class)
     if not spec or type(spells) ~= "table" then return "No active specialization." end
@@ -870,6 +916,24 @@ local function checkAndApply(player, spells)
         end
     end
     if chosen then owner[chosen.spell] = chosen.id end
+    -- glyphs: allowed for this spec and level, in an open socket of their type, one per socket
+    local _, glyphs = getGlyphs(class)
+    local open, filled, socketOf = socketCounts(class, player:GetLevel()), {}, {}
+    for id, glyph in pairs(glyphs) do
+        if owner[id] then return "A glyph uses the same spell as a talent." end
+        managed[id] = true
+        if build[id] then
+            local socket = type(sockets) == "table" and sockets[id]
+            if not isId(socket) or filled[socket] or math.floor(socket / 10) ~= glyph.type
+                or socket % 10 < 1 or socket % 10 > math.min(open[glyph.type] or 0, 3) then
+                return "A glyph is in a socket that isn't open."
+            end
+            if not allowedForSpec(glyph, spec) or player:GetLevel() < glyph.minLevel then
+                return "A glyph isn't available to this specialization."
+            end
+            filled[socket], socketOf[id], owner[id] = true, socket, 0
+        end
+    end
     for id in pairs(build) do
         if not owner[id] then return "The build contains an unknown talent." end
     end
@@ -918,13 +982,16 @@ local function checkAndApply(player, spells)
         if not player:HasSpell(id) then player:LearnSpell(id) end
         if player:HasSpell(id) then saveSpell(player, class, spec, id, owner[id]) end
     end
+    for id, socket in pairs(socketOf) do
+        CharDBQuery(string.format("UPDATE aa_character_talents SET Socket = %d WHERE guid = %d AND Specialization = %d AND SpellKnown = %d", socket, player:GetGUIDLow(), spec, id))
+    end
     grantBaseline(player)
     player:SaveToDB()
 end
 
-function talentHandler.ApplyBuild(player, spells)
+function talentHandler.ApplyBuild(player, spells, sockets)
     local problem = "You can't change talents while in combat."
-    if not player:IsInCombat() then problem = checkAndApply(player, spells) end
+    if not player:IsInCombat() then problem = checkAndApply(player, spells, sockets) end
     if problem then say(player, "|cffff0000"..problem) end
     AIO.Handle(player, "TALENT_CLIENT", "BuildResult", problem == nil)
 end
@@ -946,7 +1013,7 @@ talentHandler.LoadLoadouts = sendLoadouts
 function talentHandler.SaveLoadout(player, slot, name, talents, bars)
     local spec = getActiveSpec(player, CLASS_NAMES[player:GetClass()])
     if not spec or not (slot == 0 or isId(slot)) or not isText(name, 64) or name == ""
-        or not isText(talents, 4000) or talents:find("[^%d,]") or not isText(bars, 16000) then
+        or not isText(talents, 4000) or talents:find("[^%d,:]") or not isText(bars, 16000) then
         return false
     end
     if slot == 0 then

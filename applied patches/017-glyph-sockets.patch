@@ -1,0 +1,435 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 4c390ff..123bf43 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -207,9 +207,10 @@ customTalentual.talentualAllSpells = customTalentual.talentualAllSpells or {}
+ -- so the whole window (ranks, gates, points, affinity) previews it without other changes.
+ local RealIsSpellKnown = IsSpellKnown
+ local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
++local glyphs, glyphSockets = {}, {} -- class glyphs, and spell -> socket as learned
+ 
+ local function IsSpellKnown(id)
+-	if staged and (staged[id] or managed[id]) then return staged[id] == true end
++	if staged and (staged[id] or managed[id]) then return staged[id] ~= nil and staged[id] ~= false end
+ 	return RealIsSpellKnown(id)
+ end
+ 
+@@ -268,15 +269,16 @@ local function RebuildManaged()
+ 		if key:match(":"..spec.."$") then add(slots) end
+ 	end
+ 	for _, affinity in ipairs(customTalentual.affinities or {}) do managed[affinity.spell] = true end
++	for _, glyph in ipairs(glyphs) do managed[glyph.spell] = true end
+ end
+ 
+ local function CurrentBuild()
+ 	RebuildManaged()
+ 	local build = {}
+ 	for id in pairs(managed) do
+-		if IsSpellKnown(id) then build[id] = true end
++		if IsSpellKnown(id) then build[id] = glyphSockets[id] or true end
+ 	end
+-	for id in pairs(staged or {}) do build[id] = true end
++	for id, value in pairs(staged or {}) do build[id] = value end
+ 	return build
+ end
+ 
+@@ -337,6 +339,11 @@ local function Stage(action, a, b)
+ 		end
+ 		ClearSlot(a)
+ 		if a.TalentType == "rank" and rank > 1 then staged[spells[rank - 1]] = true end
++	elseif action == "glyph" then
++		for _, glyph in ipairs(glyphs) do
++			if staged[glyph.spell] == a then staged[glyph.spell] = nil end
++		end
++		if b then staged[b] = a end
+ 	elseif action == "affinity" then
+ 		for _, slots in pairs(customTalentual.affinityTrees) do
+ 			for _, slot in ipairs(slots) do ClearSlot(slot) end
+@@ -487,6 +494,7 @@ end
+ local applying
+ function talentHandler.BuildResult(player, ok)
+ 	if ok and applying then
++		glyphSockets = applying.sockets
+ 		if applying.bars then RestoreWhenReady(applying.bars, applying.spells) end
+ 		Discard()
+ 	end
+@@ -499,10 +507,13 @@ local function Apply()
+ 		print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
+ 		return
+ 	end
+-	local spells = {}
+-	for id in pairs(staged) do spells[#spells + 1] = id end
+-	applying = { spells = spells, bars = pendingBars }
+-	AIO.Handle("TALENT_SERVER", "ApplyBuild", spells)
++	local spells, sockets = {}, {}
++	for id, value in pairs(staged) do
++		spells[#spells + 1] = id
++		if type(value) == "number" then sockets[id] = value end
++	end
++	applying = { spells = spells, bars = pendingBars, sockets = sockets }
++	AIO.Handle("TALENT_SERVER", "ApplyBuild", spells, sockets)
+ end
+ 
+ -------------------------------
+@@ -518,7 +529,9 @@ end
+ local function LoadBuild(loadout)
+ 	BeginChange()
+ 	staged = {}
+-	for id in loadout.talents:gmatch("%d+") do staged[tonumber(id)] = true end
++	for id, socket in loadout.talents:gmatch("(%d+):?(%d*)") do
++		staged[tonumber(id)] = tonumber(socket) or true
++	end
+ 	needsPrune = false
+ 	pendingBars = loadout.bars
+ 	for _, affinity in ipairs(customTalentual.affinities) do
+@@ -530,7 +543,9 @@ end
+ 
+ local function SaveBuild(slot, name)
+ 	local ids = {}
+-	for id in pairs(CurrentBuild()) do ids[#ids + 1] = id end
++	for id, value in pairs(CurrentBuild()) do
++		ids[#ids + 1] = type(value) == "number" and (id..":"..value) or id
++	end
+ 	AIO.Handle("TALENT_SERVER", "SaveLoadout", slot, name, table.concat(ids, ","), pendingBars or CaptureBars())
+ end
+ 
+@@ -1202,6 +1217,205 @@ function talentHandler.InitializeTalentPoints(player, rows)
+ 	customTalentual.points = rows
+ end
+ 
++-------------------------------
++-- [Glyph sockets]
++-------------------------------
++local GLYPH_TYPES = { "Prime", "Major", "Minor" }
++
++function talentHandler.InitializeGlyphs(player, list, sockets)
++	glyphs, glyphSockets = list or {}, sockets or {}
++end
++
++local function SocketedGlyph(socket)
++	for _, glyph in ipairs(glyphs) do
++		if IsSpellKnown(glyph.spell) then
++			local where = staged and staged[glyph.spell] or glyphSockets[glyph.spell]
++			if where == socket then return glyph end
++		end
++	end
++end
++
++local function GlyphAllowed(glyph)
++	if UnitLevel("player") < glyph.minLevel then return false end
++	if not glyph.specs then return true end
++	local spec = CurrentSpec()
++	for _, allowed in ipairs(glyph.specs) do
++		if allowed == spec then return true end
++	end
++	return false
++end
++
++-- Level at which the n-th socket of a type opens, or nil if it never does.
++local function SocketLevel(kind, n)
++	for _, row in ipairs(customTalentual.points or {}) do
++		if (row[3 + kind] or 0) >= n then return row[1] end
++	end
++end
++
++local function CreateGlyphUI(mainFrame, categoryList)
++	local scale = TotalUIScaling
++	local font = "Fonts\\FRIZQT__.TTF"
++
++	-- one picker, reused by every socket; it opens upwards
++	local picker = CreateFrame("Frame", "TalentualGlyphPicker", mainFrame)
++	picker:SetSize(300*scale, 340*scale)
++	picker:SetFrameStrata("DIALOG")
++	picker:SetClampedToScreen(true)
++	picker:EnableMouse(true)
++	picker:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
++		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16,
++		insets = { left = 4, right = 4, top = 4, bottom = 4 } })
++	picker:SetBackdropColor(0, 0, 0, 0.95)
++	picker:Hide()
++	local close = CreateFrame("Button", nil, picker, "UIPanelCloseButton")
++	close:SetPoint("TOPRIGHT", picker, "TOPRIGHT")
++	local search = CreateFrame("EditBox", "TalentualGlyphSearch", picker, "InputBoxTemplate")
++	search:SetSize(220*scale, 20)
++	search:SetPoint("TOPLEFT", picker, "TOPLEFT", 16, -10)
++	search:SetAutoFocus(false)
++	local scroll = CreateFrame("ScrollFrame", "TalentualGlyphScroll", picker, "UIPanelScrollFrameTemplate")
++	scroll:SetPoint("TOPLEFT", picker, "TOPLEFT", 10, -36)
++	scroll:SetPoint("BOTTOMRIGHT", picker, "BOTTOMRIGHT", -30, 10)
++	local content = CreateFrame("Frame", nil, scroll)
++	content:SetSize(260*scale, 10)
++	scroll:SetScrollChild(content)
++
++	local rows, current = {}, nil
++	local function Fill()
++		for _, row in ipairs(rows) do row:Hide() end
++		local filter, count = (search:GetText() or ""):lower(), 0
++		for _, glyph in ipairs(glyphs) do
++			local name, _, icon = GetSpellInfo(glyph.spell)
++			if glyph.type == math.floor(current/10) and name and GlyphAllowed(glyph) and name:lower():find(filter, 1, true) then
++				count = count + 1
++				local row = rows[count]
++				if not row then
++					row = CreateFrame("Button", nil, content)
++					row:SetSize(260*scale, 34*scale)
++					row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -(count - 1)*36*scale)
++					row.icon = row:CreateTexture(nil, "ARTWORK")
++					row.icon:SetSize(32*scale, 32*scale)
++					row.icon:SetPoint("LEFT", row, "LEFT")
++					row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
++					row.name:SetPoint("LEFT", row.icon, "RIGHT", 8, 0)
++					row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight")
++					row:SetScript("OnEnter", function(self)
++						GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
++						GameTooltip:SetHyperlink("spell:"..self.spell)
++						GameTooltip:Show()
++					end)
++					row:SetScript("OnLeave", function() GameTooltip:Hide() end)
++					rows[count] = row
++				end
++				local used = IsSpellKnown(glyph.spell)
++				row.spell = glyph.spell
++				row.icon:SetTexture(icon)
++				row.icon:SetDesaturated(used)
++				row.name:SetText(used and ("|cff808080"..name.." (in use)|r") or name)
++				row:SetScript("OnClick", function()
++					if used or UnitAffectingCombat("player") then return end
++					Stage("glyph", current, glyph.spell)
++					picker:Hide()
++				end)
++				row:Show()
++			end
++		end
++		content:SetHeight(math.max(count*36*scale, 10))
++	end
++	search:SetScript("OnTextChanged", function() if current then Fill() end end)
++	search:SetScript("OnEscapePressed", function() picker:Hide() end)
++
++	local holder = CreateFrame("Frame", nil, mainFrame)
++	holder:SetAllPoints(mainFrame)
++	local sockets = {}
++	for kind, centre in ipairs({ 0, -490, 490 }) do -- prime in the middle, major left, minor right
++		local label = holder:CreateFontString(nil, "OVERLAY")
++		label:SetFont(font, 18*scale, "OUTLINE")
++		label:SetPoint("RIGHT", mainFrame, "BOTTOM", (centre - 115)*scale, 94*scale)
++		label:SetText(GLYPH_TYPES[kind])
++		for n = 1, 3 do
++			local socket = CreateFrame("Button", nil, holder)
++			socket.code = kind*10 + n
++			socket:SetSize(52*scale, 52*scale)
++			socket:SetPoint("BOTTOM", mainFrame, "BOTTOM", (centre + (n - 2)*74)*scale, 68*scale)
++			socket:RegisterForClicks("LeftButtonUp", "RightButtonUp")
++			socket.icon = socket:CreateTexture(nil, "ARTWORK")
++			socket.icon:SetSize(40*scale, 40*scale)
++			socket.icon:SetPoint("CENTER", socket, "CENTER")
++			socket.ring = socket:CreateTexture(nil, "OVERLAY") -- choice talent frame
++			socket.ring:SetSize(70*scale, 70*scale)
++			socket.ring:SetPoint("CENTER", socket, "CENTER")
++			socket.level = socket:CreateFontString(nil, "OVERLAY")
++			socket.level:SetFont(font, 16*scale, "OUTLINE")
++			socket.level:SetPoint("CENTER", socket, "CENTER")
++
++			socket:SetScript("OnClick", function(self, mouse)
++				if self.locked or UnitAffectingCombat("player") then return end
++				if mouse == "RightButton" then
++					if SocketedGlyph(self.code) then Stage("glyph", self.code, nil) end
++					picker:Hide()
++					return
++				end
++				current = self.code
++				search:SetText("")
++				picker:ClearAllPoints()
++				picker:SetPoint("BOTTOM", self, "TOP", 0, 12*scale)
++				picker:Show()
++				Fill()
++			end)
++			socket:SetScript("OnEnter", function(self)
++				GameTooltip:SetOwner(self, "ANCHOR_TOP")
++				local glyph = SocketedGlyph(self.code)
++				if glyph then
++					GameTooltip:SetHyperlink("spell:"..glyph.spell)
++					GameTooltip:AddLine("Right click to remove", 1, 1, 1)
++				elseif self.locked then
++					local level = SocketLevel(kind, n)
++					GameTooltip:SetText(GLYPH_TYPES[kind].." glyph socket")
++					GameTooltip:AddLine(level and ("Unlocks at level "..level) or "Not available", 1, 0.1, 0.1)
++				else
++					GameTooltip:SetText(GLYPH_TYPES[kind].." glyph socket")
++					GameTooltip:AddLine("Click to choose a glyph", 1, 1, 1)
++				end
++				GameTooltip:Show()
++			end)
++			socket:SetScript("OnLeave", function() GameTooltip:Hide() end)
++			sockets[#sockets + 1] = { frame = socket, kind = kind, n = n }
++		end
++	end
++
++	local spec
++	local driver = CreateFrame("Frame", nil, mainFrame)
++	driver:SetScript("OnUpdate", function()
++		local now = CurrentSpec()
++		if now ~= spec then
++			spec = now
++			picker:Hide()
++			AIO.Handle("TALENT_SERVER", "LoadGlyphs")
++		end
++		if categoryList:IsShown() or now == 0 then
++			holder:Hide()
++			picker:Hide()
++			return
++		end
++		holder:Show()
++		for _, entry in ipairs(sockets) do
++			local socket = entry.frame
++			local glyph = SocketedGlyph(socket.code)
++			local open = SocketLevel(entry.kind, entry.n)
++			socket.locked = not glyph and (not open or UnitLevel("player") < open)
++			local icon = glyph and select(3, GetSpellInfo(glyph.spell))
++			SetPortraitToTexture(socket.icon, icon or "Interface\\Icons\\INV_Inscription_Tradeskill01")
++			socket.icon:SetDesaturated(not glyph)
++			socket.icon:SetAlpha(glyph and 1 or 0.4)
++			socket.level:SetText(socket.locked and open or "")
++			-- green: filled, gold: free to fill, red: locked
++			socket.ring:SetTexture("Interface/talentual_UI/ChoiceFrame_"..(glyph and "green" or (socket.locked and "Red" or "Gold")))
++			socket.ring:SetDesaturated(socket.locked and true or false)
++		end
++	end)
++end
++
+ function initialization2()
+ 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
+ 	-- (below) for a short window after activating a specialization. Right after
+@@ -3655,6 +3869,7 @@ function initialization2()
+ 
+ 	CreateAffinityUI(mainFrame, categoryList, itemList)
+ 	CreateBuildUI(mainFrame, categoryList)
++	CreateGlyphUI(mainFrame, categoryList)
+ 
+ 	function customTalentual.BuildAffinityButtons(parent, slots)
+ 		for i, item in ipairs(slots) do
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index d090493..9d0f17c 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -127,10 +127,10 @@ end
+ 
+ function talentHandler.LoadTalentPoints(player)
+     local rows = {}
+-    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
++    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints, Extra1, Extra2, Extra3 FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
+     if q then
+         repeat
+-            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
++            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2), q:GetInt32(3), q:GetInt32(4), q:GetInt32(5) }
+         until not q:NextRow()
+     end
+     AIO.Handle(player, "TALENT_CLIENT", "InitializeTalentPoints", rows)
+@@ -829,8 +829,54 @@ function talentHandler.UnlearnAffinityTalent(player, slotId)
+     player:SaveToDB()
+ end
+ 
++-- Glyphs ----------------------------------------------------------------------------------
++-- A glyph is a passive spell placed in a socket (type*10 + position). Socket counts come from
++-- aa_talent_points.Extra1-3. Chosen glyphs are saved like talents, so spec switching carries them.
++local function getGlyphs(class)
++    local list, bySpell = {}, {}
++    local q = CharDBQuery("SELECT ID, Type, SpellID, MinimumLevel FROM aa_glyph WHERE Class = '"..class.."' ORDER BY Type, ID")
++    if q then
++        repeat
++            local glyph = { id = q:GetInt32(0), type = q:GetInt32(1), spell = q:GetInt32(2), minLevel = q:GetInt32(3) }
++            list[#list + 1] = glyph
++            bySpell[glyph.spell] = glyph
++        until not q:NextRow()
++    end
++    local specs = CharDBQuery("SELECT s.IDGlyph, s.Specialization FROM aa_glyph_spec s JOIN aa_glyph g ON g.ID = s.IDGlyph WHERE g.Class = '"..class.."'")
++    if specs then
++        repeat
++            for _, glyph in ipairs(list) do
++                if glyph.id == specs:GetInt32(0) then
++                    glyph.specs = glyph.specs or {}
++                    table.insert(glyph.specs, specs:GetInt32(1))
++                end
++            end
++        until not specs:NextRow()
++    end
++    return list, bySpell
++end
++
++local function socketCounts(class, level)
++    local q = CharDBQuery(string.format("SELECT Extra1, Extra2, Extra3 FROM aa_talent_points WHERE Class = '%s' AND Level <= %d ORDER BY Level DESC LIMIT 1", class, level))
++    if not q then return { 0, 0, 0 } end
++    return { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
++end
++
++function talentHandler.LoadGlyphs(player)
++    local class = CLASS_NAMES[player:GetClass()]
++    local spec = getActiveSpec(player, class)
++    local sockets = {}
++    local q = spec and CharDBQuery(string.format("SELECT SpellKnown, Socket FROM aa_character_talents WHERE guid = %d AND Specialization = %d AND Socket > 0", player:GetGUIDLow(), spec))
++    if q then
++        repeat
++            sockets[q:GetInt32(0)] = q:GetInt32(1)
++        until not q:NextRow()
++    end
++    AIO.Handle(player, "TALENT_CLIENT", "InitializeGlyphs", (getGlyphs(class)), sockets)
++end
++
+ -- Validates the whole build first and changes nothing unless all of it is allowed.
+-local function checkAndApply(player, spells)
++local function checkAndApply(player, spells, sockets)
+     local class = CLASS_NAMES[player:GetClass()]
+     local spec = getActiveSpec(player, class)
+     if not spec or type(spells) ~= "table" then return "No active specialization." end
+@@ -870,6 +916,24 @@ local function checkAndApply(player, spells)
+         end
+     end
+     if chosen then owner[chosen.spell] = chosen.id end
++    -- glyphs: allowed for this spec and level, in an open socket of their type, one per socket
++    local _, glyphs = getGlyphs(class)
++    local open, filled, socketOf = socketCounts(class, player:GetLevel()), {}, {}
++    for id, glyph in pairs(glyphs) do
++        if owner[id] then return "A glyph uses the same spell as a talent." end
++        managed[id] = true
++        if build[id] then
++            local socket = type(sockets) == "table" and sockets[id]
++            if not isId(socket) or filled[socket] or math.floor(socket / 10) ~= glyph.type
++                or socket % 10 < 1 or socket % 10 > math.min(open[glyph.type] or 0, 3) then
++                return "A glyph is in a socket that isn't open."
++            end
++            if not allowedForSpec(glyph, spec) or player:GetLevel() < glyph.minLevel then
++                return "A glyph isn't available to this specialization."
++            end
++            filled[socket], socketOf[id], owner[id] = true, socket, 0
++        end
++    end
+     for id in pairs(build) do
+         if not owner[id] then return "The build contains an unknown talent." end
+     end
+@@ -918,13 +982,16 @@ local function checkAndApply(player, spells)
+         if not player:HasSpell(id) then player:LearnSpell(id) end
+         if player:HasSpell(id) then saveSpell(player, class, spec, id, owner[id]) end
+     end
++    for id, socket in pairs(socketOf) do
++        CharDBQuery(string.format("UPDATE aa_character_talents SET Socket = %d WHERE guid = %d AND Specialization = %d AND SpellKnown = %d", socket, player:GetGUIDLow(), spec, id))
++    end
+     grantBaseline(player)
+     player:SaveToDB()
+ end
+ 
+-function talentHandler.ApplyBuild(player, spells)
++function talentHandler.ApplyBuild(player, spells, sockets)
+     local problem = "You can't change talents while in combat."
+-    if not player:IsInCombat() then problem = checkAndApply(player, spells) end
++    if not player:IsInCombat() then problem = checkAndApply(player, spells, sockets) end
+     if problem then say(player, "|cffff0000"..problem) end
+     AIO.Handle(player, "TALENT_CLIENT", "BuildResult", problem == nil)
+ end
+@@ -946,7 +1013,7 @@ talentHandler.LoadLoadouts = sendLoadouts
+ function talentHandler.SaveLoadout(player, slot, name, talents, bars)
+     local spec = getActiveSpec(player, CLASS_NAMES[player:GetClass()])
+     if not spec or not (slot == 0 or isId(slot)) or not isText(name, 64) or name == ""
+-        or not isText(talents, 4000) or talents:find("[^%d,]") or not isText(bars, 16000) then
++        or not isText(talents, 4000) or talents:find("[^%d,:]") or not isText(bars, 16000) then
+         return false
+     end
+     if slot == 0 then

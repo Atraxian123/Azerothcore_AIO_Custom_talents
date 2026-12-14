@@ -207,9 +207,10 @@ customTalentual.talentualAllSpells = customTalentual.talentualAllSpells or {}
 -- so the whole window (ranks, gates, points, affinity) previews it without other changes.
 local RealIsSpellKnown = IsSpellKnown
 local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
+local glyphs, glyphSockets = {}, {} -- class glyphs, and spell -> socket as learned
 
 local function IsSpellKnown(id)
-	if staged and (staged[id] or managed[id]) then return staged[id] == true end
+	if staged and (staged[id] or managed[id]) then return staged[id] ~= nil and staged[id] ~= false end
 	return RealIsSpellKnown(id)
 end
 
@@ -268,15 +269,16 @@ local function RebuildManaged()
 		if key:match(":"..spec.."$") then add(slots) end
 	end
 	for _, affinity in ipairs(customTalentual.affinities or {}) do managed[affinity.spell] = true end
+	for _, glyph in ipairs(glyphs) do managed[glyph.spell] = true end
 end
 
 local function CurrentBuild()
 	RebuildManaged()
 	local build = {}
 	for id in pairs(managed) do
-		if IsSpellKnown(id) then build[id] = true end
+		if IsSpellKnown(id) then build[id] = glyphSockets[id] or true end
 	end
-	for id in pairs(staged or {}) do build[id] = true end
+	for id, value in pairs(staged or {}) do build[id] = value end
 	return build
 end
 
@@ -337,6 +339,11 @@ local function Stage(action, a, b)
 		end
 		ClearSlot(a)
 		if a.TalentType == "rank" and rank > 1 then staged[spells[rank - 1]] = true end
+	elseif action == "glyph" then
+		for _, glyph in ipairs(glyphs) do
+			if staged[glyph.spell] == a then staged[glyph.spell] = nil end
+		end
+		if b then staged[b] = a end
 	elseif action == "affinity" then
 		for _, slots in pairs(customTalentual.affinityTrees) do
 			for _, slot in ipairs(slots) do ClearSlot(slot) end
@@ -487,6 +494,7 @@ end
 local applying
 function talentHandler.BuildResult(player, ok)
 	if ok and applying then
+		glyphSockets = applying.sockets
 		if applying.bars then RestoreWhenReady(applying.bars, applying.spells) end
 		Discard()
 	end
@@ -499,10 +507,13 @@ local function Apply()
 		print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
 		return
 	end
-	local spells = {}
-	for id in pairs(staged) do spells[#spells + 1] = id end
-	applying = { spells = spells, bars = pendingBars }
-	AIO.Handle("TALENT_SERVER", "ApplyBuild", spells)
+	local spells, sockets = {}, {}
+	for id, value in pairs(staged) do
+		spells[#spells + 1] = id
+		if type(value) == "number" then sockets[id] = value end
+	end
+	applying = { spells = spells, bars = pendingBars, sockets = sockets }
+	AIO.Handle("TALENT_SERVER", "ApplyBuild", spells, sockets)
 end
 
 -------------------------------
@@ -518,7 +529,9 @@ end
 local function LoadBuild(loadout)
 	BeginChange()
 	staged = {}
-	for id in loadout.talents:gmatch("%d+") do staged[tonumber(id)] = true end
+	for id, socket in loadout.talents:gmatch("(%d+):?(%d*)") do
+		staged[tonumber(id)] = tonumber(socket) or true
+	end
 	needsPrune = false
 	pendingBars = loadout.bars
 	for _, affinity in ipairs(customTalentual.affinities) do
@@ -530,7 +543,9 @@ end
 
 local function SaveBuild(slot, name)
 	local ids = {}
-	for id in pairs(CurrentBuild()) do ids[#ids + 1] = id end
+	for id, value in pairs(CurrentBuild()) do
+		ids[#ids + 1] = type(value) == "number" and (id..":"..value) or id
+	end
 	AIO.Handle("TALENT_SERVER", "SaveLoadout", slot, name, table.concat(ids, ","), pendingBars or CaptureBars())
 end
 
@@ -1200,6 +1215,205 @@ StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
 
 function talentHandler.InitializeTalentPoints(player, rows)
 	customTalentual.points = rows
+end
+
+-------------------------------
+-- [Glyph sockets]
+-------------------------------
+local GLYPH_TYPES = { "Prime", "Major", "Minor" }
+
+function talentHandler.InitializeGlyphs(player, list, sockets)
+	glyphs, glyphSockets = list or {}, sockets or {}
+end
+
+local function SocketedGlyph(socket)
+	for _, glyph in ipairs(glyphs) do
+		if IsSpellKnown(glyph.spell) then
+			local where = staged and staged[glyph.spell] or glyphSockets[glyph.spell]
+			if where == socket then return glyph end
+		end
+	end
+end
+
+local function GlyphAllowed(glyph)
+	if UnitLevel("player") < glyph.minLevel then return false end
+	if not glyph.specs then return true end
+	local spec = CurrentSpec()
+	for _, allowed in ipairs(glyph.specs) do
+		if allowed == spec then return true end
+	end
+	return false
+end
+
+-- Level at which the n-th socket of a type opens, or nil if it never does.
+local function SocketLevel(kind, n)
+	for _, row in ipairs(customTalentual.points or {}) do
+		if (row[3 + kind] or 0) >= n then return row[1] end
+	end
+end
+
+local function CreateGlyphUI(mainFrame, categoryList)
+	local scale = TotalUIScaling
+	local font = "Fonts\\FRIZQT__.TTF"
+
+	-- one picker, reused by every socket; it opens upwards
+	local picker = CreateFrame("Frame", "TalentualGlyphPicker", mainFrame)
+	picker:SetSize(300*scale, 340*scale)
+	picker:SetFrameStrata("DIALOG")
+	picker:SetClampedToScreen(true)
+	picker:EnableMouse(true)
+	picker:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16,
+		insets = { left = 4, right = 4, top = 4, bottom = 4 } })
+	picker:SetBackdropColor(0, 0, 0, 0.95)
+	picker:Hide()
+	local close = CreateFrame("Button", nil, picker, "UIPanelCloseButton")
+	close:SetPoint("TOPRIGHT", picker, "TOPRIGHT")
+	local search = CreateFrame("EditBox", "TalentualGlyphSearch", picker, "InputBoxTemplate")
+	search:SetSize(220*scale, 20)
+	search:SetPoint("TOPLEFT", picker, "TOPLEFT", 16, -10)
+	search:SetAutoFocus(false)
+	local scroll = CreateFrame("ScrollFrame", "TalentualGlyphScroll", picker, "UIPanelScrollFrameTemplate")
+	scroll:SetPoint("TOPLEFT", picker, "TOPLEFT", 10, -36)
+	scroll:SetPoint("BOTTOMRIGHT", picker, "BOTTOMRIGHT", -30, 10)
+	local content = CreateFrame("Frame", nil, scroll)
+	content:SetSize(260*scale, 10)
+	scroll:SetScrollChild(content)
+
+	local rows, current = {}, nil
+	local function Fill()
+		for _, row in ipairs(rows) do row:Hide() end
+		local filter, count = (search:GetText() or ""):lower(), 0
+		for _, glyph in ipairs(glyphs) do
+			local name, _, icon = GetSpellInfo(glyph.spell)
+			if glyph.type == math.floor(current/10) and name and GlyphAllowed(glyph) and name:lower():find(filter, 1, true) then
+				count = count + 1
+				local row = rows[count]
+				if not row then
+					row = CreateFrame("Button", nil, content)
+					row:SetSize(260*scale, 34*scale)
+					row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -(count - 1)*36*scale)
+					row.icon = row:CreateTexture(nil, "ARTWORK")
+					row.icon:SetSize(32*scale, 32*scale)
+					row.icon:SetPoint("LEFT", row, "LEFT")
+					row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+					row.name:SetPoint("LEFT", row.icon, "RIGHT", 8, 0)
+					row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight")
+					row:SetScript("OnEnter", function(self)
+						GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+						GameTooltip:SetHyperlink("spell:"..self.spell)
+						GameTooltip:Show()
+					end)
+					row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+					rows[count] = row
+				end
+				local used = IsSpellKnown(glyph.spell)
+				row.spell = glyph.spell
+				row.icon:SetTexture(icon)
+				row.icon:SetDesaturated(used)
+				row.name:SetText(used and ("|cff808080"..name.." (in use)|r") or name)
+				row:SetScript("OnClick", function()
+					if used or UnitAffectingCombat("player") then return end
+					Stage("glyph", current, glyph.spell)
+					picker:Hide()
+				end)
+				row:Show()
+			end
+		end
+		content:SetHeight(math.max(count*36*scale, 10))
+	end
+	search:SetScript("OnTextChanged", function() if current then Fill() end end)
+	search:SetScript("OnEscapePressed", function() picker:Hide() end)
+
+	local holder = CreateFrame("Frame", nil, mainFrame)
+	holder:SetAllPoints(mainFrame)
+	local sockets = {}
+	for kind, centre in ipairs({ 0, -490, 490 }) do -- prime in the middle, major left, minor right
+		local label = holder:CreateFontString(nil, "OVERLAY")
+		label:SetFont(font, 18*scale, "OUTLINE")
+		label:SetPoint("RIGHT", mainFrame, "BOTTOM", (centre - 115)*scale, 94*scale)
+		label:SetText(GLYPH_TYPES[kind])
+		for n = 1, 3 do
+			local socket = CreateFrame("Button", nil, holder)
+			socket.code = kind*10 + n
+			socket:SetSize(52*scale, 52*scale)
+			socket:SetPoint("BOTTOM", mainFrame, "BOTTOM", (centre + (n - 2)*74)*scale, 68*scale)
+			socket:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+			socket.icon = socket:CreateTexture(nil, "ARTWORK")
+			socket.icon:SetSize(40*scale, 40*scale)
+			socket.icon:SetPoint("CENTER", socket, "CENTER")
+			socket.ring = socket:CreateTexture(nil, "OVERLAY") -- choice talent frame
+			socket.ring:SetSize(70*scale, 70*scale)
+			socket.ring:SetPoint("CENTER", socket, "CENTER")
+			socket.level = socket:CreateFontString(nil, "OVERLAY")
+			socket.level:SetFont(font, 16*scale, "OUTLINE")
+			socket.level:SetPoint("CENTER", socket, "CENTER")
+
+			socket:SetScript("OnClick", function(self, mouse)
+				if self.locked or UnitAffectingCombat("player") then return end
+				if mouse == "RightButton" then
+					if SocketedGlyph(self.code) then Stage("glyph", self.code, nil) end
+					picker:Hide()
+					return
+				end
+				current = self.code
+				search:SetText("")
+				picker:ClearAllPoints()
+				picker:SetPoint("BOTTOM", self, "TOP", 0, 12*scale)
+				picker:Show()
+				Fill()
+			end)
+			socket:SetScript("OnEnter", function(self)
+				GameTooltip:SetOwner(self, "ANCHOR_TOP")
+				local glyph = SocketedGlyph(self.code)
+				if glyph then
+					GameTooltip:SetHyperlink("spell:"..glyph.spell)
+					GameTooltip:AddLine("Right click to remove", 1, 1, 1)
+				elseif self.locked then
+					local level = SocketLevel(kind, n)
+					GameTooltip:SetText(GLYPH_TYPES[kind].." glyph socket")
+					GameTooltip:AddLine(level and ("Unlocks at level "..level) or "Not available", 1, 0.1, 0.1)
+				else
+					GameTooltip:SetText(GLYPH_TYPES[kind].." glyph socket")
+					GameTooltip:AddLine("Click to choose a glyph", 1, 1, 1)
+				end
+				GameTooltip:Show()
+			end)
+			socket:SetScript("OnLeave", function() GameTooltip:Hide() end)
+			sockets[#sockets + 1] = { frame = socket, kind = kind, n = n }
+		end
+	end
+
+	local spec
+	local driver = CreateFrame("Frame", nil, mainFrame)
+	driver:SetScript("OnUpdate", function()
+		local now = CurrentSpec()
+		if now ~= spec then
+			spec = now
+			picker:Hide()
+			AIO.Handle("TALENT_SERVER", "LoadGlyphs")
+		end
+		if categoryList:IsShown() or now == 0 then
+			holder:Hide()
+			picker:Hide()
+			return
+		end
+		holder:Show()
+		for _, entry in ipairs(sockets) do
+			local socket = entry.frame
+			local glyph = SocketedGlyph(socket.code)
+			local open = SocketLevel(entry.kind, entry.n)
+			socket.locked = not glyph and (not open or UnitLevel("player") < open)
+			local icon = glyph and select(3, GetSpellInfo(glyph.spell))
+			SetPortraitToTexture(socket.icon, icon or "Interface\\Icons\\INV_Inscription_Tradeskill01")
+			socket.icon:SetDesaturated(not glyph)
+			socket.icon:SetAlpha(glyph and 1 or 0.4)
+			socket.level:SetText(socket.locked and open or "")
+			-- green: filled, gold: free to fill, red: locked
+			socket.ring:SetTexture("Interface/talentual_UI/ChoiceFrame_"..(glyph and "green" or (socket.locked and "Red" or "Gold")))
+			socket.ring:SetDesaturated(socket.locked and true or false)
+		end
+	end)
 end
 
 function initialization2()
@@ -3655,6 +3869,7 @@ function initialization2()
 
 	CreateAffinityUI(mainFrame, categoryList, itemList)
 	CreateBuildUI(mainFrame, categoryList)
+	CreateGlyphUI(mainFrame, categoryList)
 
 	function customTalentual.BuildAffinityButtons(parent, slots)
 		for i, item in ipairs(slots) do
