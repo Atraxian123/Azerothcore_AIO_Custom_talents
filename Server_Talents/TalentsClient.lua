@@ -2388,6 +2388,11 @@ function initialization2()
 				end
 	--			
 			end
+			local needed = self.pointsNeeded or 0
+			if needed > 0 and not self.active then
+				local tree = (TT == "class" and "class") or (TT == "affinity" and "affinity") or "specialization or affinity"
+				itemTooltip:AddLine("Spend "..needed.." more "..(needed == 1 and "point" or "points").." in the "..tree.." tree to unlock", 1, 0.1, 0.1, true)
+			end
 			itemTooltip:Show()
 			if buttontype == "choice" then
 				itemTooltip2:Show()
@@ -2720,6 +2725,9 @@ function initialization2()
 			if TT == "spec" then
 				talentpointsused = talentpointsused + customTalentual.affinityPoints
 			end
+			
+			-- points still missing for this talent's own threshold (shown in its tooltip)
+			self.pointsNeeded = math.max(0, talentsrequired - talentpointsused)
 			
 			if talentpointsused >= talentsrequired then	--se i punti talento usati sono minori di quelli richiesti
 				check = true
