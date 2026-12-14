@@ -118,13 +118,22 @@ local function spentPoints(player, tree, treeType, belowGate)
     return total
 end
 
-local function pointPool(level, treeType)
-    if treeType == "class" then
-        if level < 10 then return 0 end
-        return level >= 69 and 30 or 1 + math.floor((level - 9) / 2)
+-- Points come from aa_talent_points: the highest row at or below the character's level.
+local function pointPool(class, level, treeType)
+    local q = CharDBQuery(string.format("SELECT ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '%s' AND Level <= %d ORDER BY Level DESC LIMIT 1", class, level))
+    if not q then return 0 end
+    return q:GetInt32(treeType == "class" and 0 or 1)
+end
+
+function talentHandler.LoadTalentPoints(player)
+    local rows = {}
+    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
+    if q then
+        repeat
+            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
+        until not q:NextRow()
     end
-    if level < 11 then return 0 end
-    return level >= 69 and 30 or math.floor((level - 9) / 2)
+    AIO.Handle(player, "TALENT_CLIENT", "InitializeTalentPoints", rows)
 end
 
 local function talentSpells()
@@ -180,7 +189,7 @@ local function canLearnTreeSpell(player, class, spec, spellId)
                 if s.TT == "BS" then return true end
                 local spent = spentPoints(player, tree, s.TT)
                 if s.TT == "spec" then spent = spent + affinityPoints end
-                if spent + after - before <= pointPool(player:GetLevel(), s.TT) then return true end
+                if spent + after - before <= pointPool(class, player:GetLevel(), s.TT) then return true end
             end
         end
     end
@@ -781,7 +790,7 @@ function talentHandler.LearnAffinityTalent(player, slotId, choiceSpell)
 
     if costs then
         local spent = spentPoints(player, tree, "affinity") + spentPoints(player, specTree(class, spec), "spec")
-        if spent + 1 > pointPool(player:GetLevel(), "affinity") or not requirementsMet(player, s, tree, 0, talentSpells()) then
+        if spent + 1 > pointPool(class, player:GetLevel(), "affinity") or not requirementsMet(player, s, tree, 0, talentSpells()) then
             return false
         end
     end
@@ -892,8 +901,8 @@ local function checkAndApply(player, spells)
         end
     end
     local level = player:GetLevel()
-    if spentPoints(planned, tree, "class") > pointPool(level, "class")
-        or spentPoints(planned, tree, "spec") + affinityPoints > pointPool(level, "spec") then
+    if spentPoints(planned, tree, "class") > pointPool(class, level, "class")
+        or spentPoints(planned, tree, "spec") + affinityPoints > pointPool(class, level, "spec") then
         return "Not enough talent points."
     end
 

@@ -200,6 +200,19 @@ customTalentual.savedspecs = {
 
 customTalentual.talentualAllSpells = customTalentual.talentualAllSpells or {}
 
+-------------------------------
+-- [Staged changes]
+-------------------------------
+-- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
+-- so the whole window (ranks, gates, points, affinity) previews it without other changes.
+local RealIsSpellKnown = IsSpellKnown
+local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
+
+local function IsSpellKnown(id)
+	if staged and (staged[id] or managed[id]) then return staged[id] == true end
+	return RealIsSpellKnown(id)
+end
+
 local function CheckIfTalentIsKnown(TalentId)
 	local SpellId1 = customTalentual.talentualAllSpells[TalentId].SpellRank1
 	local SpellId2 = customTalentual.talentualAllSpells[TalentId].SpellRank2
@@ -226,19 +239,6 @@ end
 
 local TalentualActivated = 1
 
-
--------------------------------
--- [Staged changes]
--------------------------------
--- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
--- so the whole window (ranks, gates, points, affinity) previews it without other changes.
-local RealIsSpellKnown = IsSpellKnown
-local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
-
-local function IsSpellKnown(id)
-	if staged and (staged[id] or managed[id]) then return staged[id] == true end
-	return RealIsSpellKnown(id)
-end
 
 local function SpellsOf(slot)
 	return { slot.id, slot.id2, slot.id3, slot.id4, slot.id5 }
@@ -377,12 +377,10 @@ local function Prune()
 				end
 				local required, known = 0, 0
 				for i = 1, 9 do
-					local talent = customTalentual.talentualAllSpells[slot["RSp"..i]]
-					if (slot["RSp"..i] or 0) > 0 then
+					local talentId = slot["RSp"..i] or 0
+					if talentId > 0 then
 						required = required + 1
-						for _, id in ipairs(talent and SpellsOf(talent) or {}) do
-							if id and id > 0 and IsSpellKnown(id) then known = known + 1 break end
-						end
+						if customTalentual.talentualAllSpells[talentId] and CheckIfTalentIsKnown(talentId) then known = known + 1 end
 					end
 				end
 				if points < slot.MinReqTal or (required > 0 and known < slot.MinReqSpe) then
@@ -1200,6 +1198,10 @@ StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
 	preferredIndex = 3,
 }
 
+function talentHandler.InitializeTalentPoints(player, rows)
+	customTalentual.points = rows
+end
+
 function initialization2()
 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
 	-- (below) for a short window after activating a specialization. Right after
@@ -1221,26 +1223,16 @@ function initialization2()
 	local HeroTalentPoints = 0
 	local ClassTalentsPoints = 0
 	local function updatetalentpoints()
+		local level = UnitLevel("player")
+		playerLevel = level -- level requirements follow level-ups without a reload
+		local classPoints, specPoints = 0, 0
+		for _, row in ipairs(customTalentual.points or {}) do -- sorted by level
+			if row[1] > level then break end
+			classPoints, specPoints = row[2], row[3]
+		end
+		ClassTalentsPoints = classPoints
 		local talentpoints = 0
-		if SpecTalentsOn == 1 then		
-			if UnitLevel("player") >= 11 then		--spec talent points
-				talentpoints = UnitLevel("player") - 9
-				talentpoints = math.floor(((UnitLevel("player") - 9)/2)) * SpecTalentMultiplier
-				if UnitLevel("player") >= 69 then
-					talentpoints = 30  * SpecTalentMultiplier
-				end
-			else
-				talentpoints = 0
-			end
-		end
-		if UnitLevel("player") >= 10 then		--class talent points
-			ClassTalentsPoints = 1 + math.floor(((UnitLevel("player") - 9)/2))
-			if UnitLevel("player") >= 69 then
-				ClassTalentsPoints = 30  * SpecTalentMultiplier
-			end			
-		else
-			ClassTalentsPoints = 0
-		end
+		if SpecTalentsOn == 1 then talentpoints = specPoints end
 		return talentpoints
 	end
 
@@ -2856,15 +2848,15 @@ function initialization2()
 				self.active = false
 			elseif self.active == false and learnable == true then
 				if TT == "spec" or TT == "affinity" then
-					if talentsremaining == 0 then
+					if talentsremaining <= 0 then
 						learnable = false
 					end
 				elseif TT == "class"	then
-					if ClassTalentsRemaining == 0 then
+					if ClassTalentsRemaining <= 0 then
 						learnable = false
 					end
 				elseif TT == "hero" then
-					if HeroTalentsRemaining == 0 then
+					if HeroTalentsRemaining <= 0 then
 						learnable = false
 					end
 --				elseif TT == "T1" then
@@ -3331,15 +3323,15 @@ function initialization2()
 					self.overlay:SetHeight(40*sizemultiplier*TotalUIScaling*buttonscale)
 					self.overlay:SetPoint("CENTER", iconTexture, "CENTER", 0, 0)
 					if TT == "spec" or TT == "affinity" then
-						if talentsremaining == 0 then
+						if talentsremaining <= 0 then
 							self.overlay:SetDesaturated(true)
 						end
 					elseif TT == "class" then
-						if ClassTalentsRemaining == 0 then
+						if ClassTalentsRemaining <= 0 then
 							self.overlay:SetDesaturated(true)
 						end						
 					else 
-						if HeroTalentsRemaining == 0 then
+						if HeroTalentsRemaining <= 0 then
 							self.overlay:SetDesaturated(true)
 						end
 					end
@@ -3357,15 +3349,15 @@ function initialization2()
 						self.overlay:SetTexCoord(CoordsToTexCoords(512, 441, 0, 483, 42))
 						self.overlay:SetDesaturated(true)
 						if TT == "spec" or TT == "affinity" then
-							if talentsremaining == 0 then
+							if talentsremaining <= 0 then
 								self.overlay:SetDesaturated(true)
 							end
 						elseif TT == "class" then
-							if ClassTalentsRemaining == 0 then
+							if ClassTalentsRemaining <= 0 then
 								self.overlay:SetDesaturated(true)
 							end						
 						else 
-							if HeroTalentsRemaining == 0 then
+							if HeroTalentsRemaining <= 0 then
 								self.overlay:SetDesaturated(true)
 							end
 						end
@@ -3768,6 +3760,7 @@ function initialization1()
 	-- Specialization/tab metadata (cards) is DB-driven now; initialization2() (which
 	-- builds the actual UI) is called from talentHandler.InitializeTalentTabs once the
 	-- server responds, since it depends on customTalentual.tabInfo being populated.
+	AIO.Handle("TALENT_SERVER", "LoadTalentPoints")
 	AIO.Handle("TALENT_SERVER", "LoadAffinities")
 	AIO.Handle("TALENT_SERVER", "LoadTabs", playerClassName)
 

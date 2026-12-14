@@ -1,0 +1,178 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index bd72f6c..ddef1d2 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -1198,6 +1198,10 @@ StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
+ 	preferredIndex = 3,
+ }
+ 
++function talentHandler.InitializeTalentPoints(player, rows)
++	customTalentual.points = rows
++end
++
+ function initialization2()
+ 	-- Suppresses the "auto-forget" cascade in the talent button OnUpdate handler
+ 	-- (below) for a short window after activating a specialization. Right after
+@@ -1219,26 +1223,16 @@ function initialization2()
+ 	local HeroTalentPoints = 0
+ 	local ClassTalentsPoints = 0
+ 	local function updatetalentpoints()
+-		local talentpoints = 0
+-		if SpecTalentsOn == 1 then		
+-			if UnitLevel("player") >= 11 then		--spec talent points
+-				talentpoints = UnitLevel("player") - 9
+-				talentpoints = math.floor(((UnitLevel("player") - 9)/2)) * SpecTalentMultiplier
+-				if UnitLevel("player") >= 69 then
+-					talentpoints = 30  * SpecTalentMultiplier
+-				end
+-			else
+-				talentpoints = 0
+-			end
+-		end
+-		if UnitLevel("player") >= 10 then		--class talent points
+-			ClassTalentsPoints = 1 + math.floor(((UnitLevel("player") - 9)/2))
+-			if UnitLevel("player") >= 69 then
+-				ClassTalentsPoints = 30  * SpecTalentMultiplier
+-			end			
+-		else
+-			ClassTalentsPoints = 0
++		local level = UnitLevel("player")
++		playerLevel = level -- level requirements follow level-ups without a reload
++		local classPoints, specPoints = 0, 0
++		for _, row in ipairs(customTalentual.points or {}) do -- sorted by level
++			if row[1] > level then break end
++			classPoints, specPoints = row[2], row[3]
+ 		end
++		ClassTalentsPoints = classPoints
++		local talentpoints = 0
++		if SpecTalentsOn == 1 then talentpoints = specPoints end
+ 		return talentpoints
+ 	end
+ 
+@@ -2854,15 +2848,15 @@ function initialization2()
+ 				self.active = false
+ 			elseif self.active == false and learnable == true then
+ 				if TT == "spec" or TT == "affinity" then
+-					if talentsremaining == 0 then
++					if talentsremaining <= 0 then
+ 						learnable = false
+ 					end
+ 				elseif TT == "class"	then
+-					if ClassTalentsRemaining == 0 then
++					if ClassTalentsRemaining <= 0 then
+ 						learnable = false
+ 					end
+ 				elseif TT == "hero" then
+-					if HeroTalentsRemaining == 0 then
++					if HeroTalentsRemaining <= 0 then
+ 						learnable = false
+ 					end
+ --				elseif TT == "T1" then
+@@ -3329,15 +3323,15 @@ function initialization2()
+ 					self.overlay:SetHeight(40*sizemultiplier*TotalUIScaling*buttonscale)
+ 					self.overlay:SetPoint("CENTER", iconTexture, "CENTER", 0, 0)
+ 					if TT == "spec" or TT == "affinity" then
+-						if talentsremaining == 0 then
++						if talentsremaining <= 0 then
+ 							self.overlay:SetDesaturated(true)
+ 						end
+ 					elseif TT == "class" then
+-						if ClassTalentsRemaining == 0 then
++						if ClassTalentsRemaining <= 0 then
+ 							self.overlay:SetDesaturated(true)
+ 						end						
+ 					else 
+-						if HeroTalentsRemaining == 0 then
++						if HeroTalentsRemaining <= 0 then
+ 							self.overlay:SetDesaturated(true)
+ 						end
+ 					end
+@@ -3355,15 +3349,15 @@ function initialization2()
+ 						self.overlay:SetTexCoord(CoordsToTexCoords(512, 441, 0, 483, 42))
+ 						self.overlay:SetDesaturated(true)
+ 						if TT == "spec" or TT == "affinity" then
+-							if talentsremaining == 0 then
++							if talentsremaining <= 0 then
+ 								self.overlay:SetDesaturated(true)
+ 							end
+ 						elseif TT == "class" then
+-							if ClassTalentsRemaining == 0 then
++							if ClassTalentsRemaining <= 0 then
+ 								self.overlay:SetDesaturated(true)
+ 							end						
+ 						else 
+-							if HeroTalentsRemaining == 0 then
++							if HeroTalentsRemaining <= 0 then
+ 								self.overlay:SetDesaturated(true)
+ 							end
+ 						end
+@@ -3766,6 +3760,7 @@ function initialization1()
+ 	-- Specialization/tab metadata (cards) is DB-driven now; initialization2() (which
+ 	-- builds the actual UI) is called from talentHandler.InitializeTalentTabs once the
+ 	-- server responds, since it depends on customTalentual.tabInfo being populated.
++	AIO.Handle("TALENT_SERVER", "LoadTalentPoints")
+ 	AIO.Handle("TALENT_SERVER", "LoadAffinities")
+ 	AIO.Handle("TALENT_SERVER", "LoadTabs", playerClassName)
+ 
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index 1b8d00c..d090493 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -118,13 +118,22 @@ local function spentPoints(player, tree, treeType, belowGate)
+     return total
+ end
+ 
+-local function pointPool(level, treeType)
+-    if treeType == "class" then
+-        if level < 10 then return 0 end
+-        return level >= 69 and 30 or 1 + math.floor((level - 9) / 2)
++-- Points come from aa_talent_points: the highest row at or below the character's level.
++local function pointPool(class, level, treeType)
++    local q = CharDBQuery(string.format("SELECT ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '%s' AND Level <= %d ORDER BY Level DESC LIMIT 1", class, level))
++    if not q then return 0 end
++    return q:GetInt32(treeType == "class" and 0 or 1)
++end
++
++function talentHandler.LoadTalentPoints(player)
++    local rows = {}
++    local q = CharDBQuery("SELECT Level, ClassPoints, SpecPoints FROM aa_talent_points WHERE Class = '"..CLASS_NAMES[player:GetClass()].."' ORDER BY Level")
++    if q then
++        repeat
++            rows[#rows + 1] = { q:GetInt32(0), q:GetInt32(1), q:GetInt32(2) }
++        until not q:NextRow()
+     end
+-    if level < 11 then return 0 end
+-    return level >= 69 and 30 or math.floor((level - 9) / 2)
++    AIO.Handle(player, "TALENT_CLIENT", "InitializeTalentPoints", rows)
+ end
+ 
+ local function talentSpells()
+@@ -180,7 +189,7 @@ local function canLearnTreeSpell(player, class, spec, spellId)
+                 if s.TT == "BS" then return true end
+                 local spent = spentPoints(player, tree, s.TT)
+                 if s.TT == "spec" then spent = spent + affinityPoints end
+-                if spent + after - before <= pointPool(player:GetLevel(), s.TT) then return true end
++                if spent + after - before <= pointPool(class, player:GetLevel(), s.TT) then return true end
+             end
+         end
+     end
+@@ -781,7 +790,7 @@ function talentHandler.LearnAffinityTalent(player, slotId, choiceSpell)
+ 
+     if costs then
+         local spent = spentPoints(player, tree, "affinity") + spentPoints(player, specTree(class, spec), "spec")
+-        if spent + 1 > pointPool(player:GetLevel(), "affinity") or not requirementsMet(player, s, tree, 0, talentSpells()) then
++        if spent + 1 > pointPool(class, player:GetLevel(), "affinity") or not requirementsMet(player, s, tree, 0, talentSpells()) then
+             return false
+         end
+     end
+@@ -892,8 +901,8 @@ local function checkAndApply(player, spells)
+         end
+     end
+     local level = player:GetLevel()
+-    if spentPoints(planned, tree, "class") > pointPool(level, "class")
+-        or spentPoints(planned, tree, "spec") + affinityPoints > pointPool(level, "spec") then
++    if spentPoints(planned, tree, "class") > pointPool(class, level, "class")
++        or spentPoints(planned, tree, "spec") + affinityPoints > pointPool(class, level, "spec") then
+         return "Not enough talent points."
+     end
+ 

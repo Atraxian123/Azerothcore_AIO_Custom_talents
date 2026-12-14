@@ -1,0 +1,60 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index d9d3d72..bd72f6c 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -200,6 +200,19 @@ customTalentual.savedspecs = {
+ 
+ customTalentual.talentualAllSpells = customTalentual.talentualAllSpells or {}
+ 
++-------------------------------
++-- [Staged changes]
++-------------------------------
++-- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
++-- so the whole window (ranks, gates, points, affinity) previews it without other changes.
++local RealIsSpellKnown = IsSpellKnown
++local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
++
++local function IsSpellKnown(id)
++	if staged and (staged[id] or managed[id]) then return staged[id] == true end
++	return RealIsSpellKnown(id)
++end
++
+ local function CheckIfTalentIsKnown(TalentId)
+ 	local SpellId1 = customTalentual.talentualAllSpells[TalentId].SpellRank1
+ 	local SpellId2 = customTalentual.talentualAllSpells[TalentId].SpellRank2
+@@ -227,19 +240,6 @@ end
+ local TalentualActivated = 1
+ 
+ 
+--------------------------------
+--- [Staged changes]
+--------------------------------
+--- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
+--- so the whole window (ranks, gates, points, affinity) previews it without other changes.
+-local RealIsSpellKnown = IsSpellKnown
+-local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
+-
+-local function IsSpellKnown(id)
+-	if staged and (staged[id] or managed[id]) then return staged[id] == true end
+-	return RealIsSpellKnown(id)
+-end
+-
+ local function SpellsOf(slot)
+ 	return { slot.id, slot.id2, slot.id3, slot.id4, slot.id5 }
+ end
+@@ -377,12 +377,10 @@ local function Prune()
+ 				end
+ 				local required, known = 0, 0
+ 				for i = 1, 9 do
+-					local talent = customTalentual.talentualAllSpells[slot["RSp"..i]]
+-					if (slot["RSp"..i] or 0) > 0 then
++					local talentId = slot["RSp"..i] or 0
++					if talentId > 0 then
+ 						required = required + 1
+-						for _, id in ipairs(talent and SpellsOf(talent) or {}) do
+-							if id and id > 0 and IsSpellKnown(id) then known = known + 1 break end
+-						end
++						if customTalentual.talentualAllSpells[talentId] and CheckIfTalentIsKnown(talentId) then known = known + 1 end
+ 					end
+ 				end
+ 				if points < slot.MinReqTal or (required > 0 and known < slot.MinReqSpe) then
