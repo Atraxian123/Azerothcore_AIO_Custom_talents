@@ -2600,7 +2600,7 @@ function initialization2()
 						end
 					end
 				end
-			elseif buttontype == "choice" and id3 > 0 then
+			elseif buttontype == "choice" then
 				local chosen
 				for _, optionId in ipairs({ id, id2, id3, id4, id5 }) do
 					if optionId > 0 and IsSpellKnown(optionId) then chosen = optionId end
@@ -2625,26 +2625,6 @@ function initialization2()
 						itemTooltip:AddLine("Left click to choose", 1, 1, 1)
 					end
 				end
-			elseif buttontype == "choice" then
-				itemTooltip:SetHyperlink("spell:" .. id)
-				itemTooltip2:SetOwner(UIParent, "ANCHOR_NONE")
-				itemTooltip2:SetPoint("LEFT", itemTooltip, "RIGHT", 55, -0)		
-				itemTooltip2:SetHyperlink("spell:" .. id2)
-				
-				if self.active then
-					if IsSpellKnown(id) then
-						itemTooltip:AddLine("This spell is active", 0, 1, 0)
-						itemTooltip2:AddLine("Left click to choose", 1, 1, 1)
-					else
-						itemTooltip2:AddLine("This spell is active", 0, 1, 0)
-						itemTooltip:AddLine("Left click to choose", 1, 1, 1)
-					end
-				else
-					itemTooltip:AddLine("This spell is not active", 1, 0, 0)
-					if learnable == true then
-						itemTooltip:AddLine("Left click to learn", 1, 1, 1)
-					end
-				end			
 			else
 				itemTooltip:SetHyperlink("spell:" .. id)
 				if self.active then
@@ -2663,9 +2643,6 @@ function initialization2()
 				itemTooltip:AddLine("Spend "..needed.." more "..(needed == 1 and "point" or "points").." in the "..tree.." tree to unlock", 1, 0.1, 0.1, true)
 			end
 			itemTooltip:Show()
-			if buttontype == "choice" and id3 == 0 then
-				itemTooltip2:Show()
-			end
 		end)
 		if not success then
 			print("Error: " .. result)
