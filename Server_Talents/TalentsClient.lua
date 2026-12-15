@@ -311,6 +311,9 @@ local function Stage(action, a, b)
 		staged[a] = true
 	elseif action == "unlearn" then
 		staged[a] = nil
+	elseif action == "choice" then
+		for _, id in ipairs(a) do staged[id] = nil end
+		staged[b] = true
 	elseif action == "swap" then
 		staged[a], staged[b] = true, nil
 	elseif action == "affinityLearn" then
@@ -1131,7 +1134,6 @@ local choicePopup
 
 local function CreateChoicePopup()
 	local popup = CreateFrame("Frame", "TalentualChoicePopup", customTalentualFrame)
-	popup:SetSize(150*TotalUIScaling, 95*TotalUIScaling)
 	popup:SetFrameStrata("DIALOG")
 	popup:SetClampedToScreen(true)
 	popup:EnableMouse(true)
@@ -1149,29 +1151,6 @@ local function CreateChoicePopup()
 	close:SetPoint("TOPRIGHT", popup, "TOPRIGHT", 0, 0)
 
 	popup.options = {}
-	for i = 1, 2 do
-		local option = CreateFrame("Button", nil, popup)
-		option:SetSize(48*TotalUIScaling, 48*TotalUIScaling)
-		option:SetPoint("BOTTOM", popup, "BOTTOM", (i == 1 and -32 or 32)*TotalUIScaling, 14*TotalUIScaling)
-		option.icon = option:CreateTexture(nil, "ARTWORK")
-		option.icon:SetAllPoints(option)
-		option:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-		option:SetScript("OnEnter", function(self)
-			GameTooltip:SetOwner(self, "ANCHOR_TOP")
-			GameTooltip:SetHyperlink("spell:"..self.spellId)
-			if IsSpellKnown(self.spellId) then GameTooltip:AddLine("Currently chosen", 0, 1, 0) end
-			GameTooltip:Show()
-		end)
-		option:SetScript("OnLeave", function() GameTooltip:Hide() end)
-		option:SetScript("OnClick", function(self)
-			local onPick, spellId = popup.onPick, self.spellId
-			popup:Hide()
-			GameTooltip:Hide()
-			if onPick then onPick(spellId) end
-		end)
-		popup.options[i] = option
-	end
-
 	-- close when the talent it belongs to is no longer on screen (spec or view change)
 	popup:SetScript("OnUpdate", function(self)
 		if not self.anchor:IsVisible() then self:Hide() end
@@ -1183,21 +1162,72 @@ local function CreateChoicePopup()
 	return popup
 end
 
+local function CreateChoiceOption(popup)
+	local option = CreateFrame("Button", nil, popup)
+	option:SetSize(48*TotalUIScaling, 48*TotalUIScaling)
+	option.icon = option:CreateTexture(nil, "ARTWORK")
+	option.icon:SetAllPoints(option)
+	option:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
+	option:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:SetHyperlink("spell:"..self.spellId)
+		if IsSpellKnown(self.spellId) then GameTooltip:AddLine("Currently chosen", 0, 1, 0) end
+		GameTooltip:Show()
+	end)
+	option:SetScript("OnLeave", function() GameTooltip:Hide() end)
+	option:SetScript("OnClick", function(self)
+		local onPick, spellId = popup.onPick, self.spellId
+		popup:Hide()
+		GameTooltip:Hide()
+		if onPick then onPick(spellId) end
+	end)
+	return option
+end
+
 -- One frame, reused by every choice talent.
-local function ShowChoicePopup(anchor, spell1, spell2, onPick)
+local function ShowChoicePopup(anchor, spells, onPick)
 	choicePopup = choicePopup or CreateChoicePopup()
 	choicePopup.anchor, choicePopup.onPick = anchor, onPick
-	for i, spellId in ipairs({ spell1, spell2 }) do
-		local option = choicePopup.options[i]
+	local count, step = #spells, 64*TotalUIScaling
+	choicePopup:SetSize(count*step + 30*TotalUIScaling, 95*TotalUIScaling)
+	local anyKnown = false
+	for _, spellId in ipairs(spells) do anyKnown = anyKnown or IsSpellKnown(spellId) end
+	for i, option in ipairs(choicePopup.options) do
+		if i > count then option:Hide() end
+	end
+	for i, spellId in ipairs(spells) do
+		local option = choicePopup.options[i] or CreateChoiceOption(choicePopup)
+		choicePopup.options[i] = option
 		local _, _, icon = GetSpellInfo(spellId)
 		option.spellId = spellId
 		option.icon:SetTexture(icon)
-		-- once one option is learned, the other one is greyed out
-		option.icon:SetDesaturated(not IsSpellKnown(spellId) and (IsSpellKnown(spell1) or IsSpellKnown(spell2)))
+		-- once one option is learned, the others are greyed out
+		option.icon:SetDesaturated(anyKnown and not IsSpellKnown(spellId))
+		option:ClearAllPoints()
+		option:SetPoint("BOTTOM", choicePopup, "BOTTOM", (i - (count + 1) / 2) * step, 14*TotalUIScaling)
+		option:Show()
 	end
 	choicePopup:ClearAllPoints()
 	choicePopup:SetPoint("BOTTOM", anchor, "TOP", 0, 5*TotalUIScaling)
 	choicePopup:Show()
+end
+
+-- Name, type and description of a spell, read from a hidden tooltip.
+local scanner
+local function SpellText(spellId)
+	scanner = scanner or CreateFrame("GameTooltip", "TalentualScanTooltip", nil, "GameTooltipTemplate")
+	scanner:SetOwner(UIParent, "ANCHOR_NONE")
+	scanner:SetHyperlink("spell:"..spellId)
+	local name, kind, description = GetSpellInfo(spellId) or "Spell "..spellId, "Ability", ""
+	for line = 2, scanner:NumLines() do
+		for _, side in ipairs({ "Left", "Right" }) do
+			local text = _G["TalentualScanTooltipText"..side..line] and _G["TalentualScanTooltipText"..side..line]:GetText()
+			if text == SPELL_PASSIVE then kind = "Passive" end
+			if side == "Left" and text and #text > #description then description = text end
+		end
+	end
+	if description == SPELL_PASSIVE or description == kind then description = "" end
+	return name, kind, description
 end
 
 StaticPopupDialogs["TALENTUAL_CONFIRM_UNLEARN"] = {
@@ -2206,7 +2236,7 @@ function initialization2()
 --							elseif spell.TT == "T6" then
 --								CountT6 = CountT6 + 5							
 							end				
-						elseif spell.TalentType == "choice" and IsSpellKnown(spell.id2) then
+						elseif spell.TalentType == "choice" and SlotCost(spell) > 0 then
 							if spell.TT == "spec" then
 								count = count + 1
 							elseif spell.TT == "class" then
@@ -2570,6 +2600,31 @@ function initialization2()
 						end
 					end
 				end
+			elseif buttontype == "choice" and id3 > 0 then
+				local chosen
+				for _, optionId in ipairs({ id, id2, id3, id4, id5 }) do
+					if optionId > 0 and IsSpellKnown(optionId) then chosen = optionId end
+				end
+				if chosen then
+					itemTooltip:SetHyperlink("spell:" .. chosen)
+					itemTooltip:AddLine("This spell is active", 0, 1, 0)
+					itemTooltip:AddLine("Left click to change", 1, 1, 1)
+				else
+					itemTooltip:AddLine("Choose one:", 0, 1, 0)
+					for _, optionId in ipairs({ id, id2, id3, id4, id5 }) do
+						if optionId > 0 then
+							local name, kind, description = SpellText(optionId)
+							itemTooltip:AddLine(" ")
+							itemTooltip:AddLine(name, 1, 1, 1)
+							itemTooltip:AddLine(kind, 0.5, 0.5, 0.5)
+							if description ~= "" then itemTooltip:AddLine(description, 1, 0.82, 0, true) end
+						end
+					end
+					if learnable == true then
+						itemTooltip:AddLine(" ")
+						itemTooltip:AddLine("Left click to choose", 1, 1, 1)
+					end
+				end
 			elseif buttontype == "choice" then
 				itemTooltip:SetHyperlink("spell:" .. id)
 				itemTooltip2:SetOwner(UIParent, "ANCHOR_NONE")
@@ -2608,7 +2663,7 @@ function initialization2()
 				itemTooltip:AddLine("Spend "..needed.." more "..(needed == 1 and "point" or "points").." in the "..tree.." tree to unlock", 1, 0.1, 0.1, true)
 			end
 			itemTooltip:Show()
-			if buttontype == "choice" then
+			if buttontype == "choice" and id3 == 0 then
 				itemTooltip2:Show()
 			end
 		end)
@@ -2646,19 +2701,20 @@ function initialization2()
 			-- choice talents open the popup with both options
 			if button == "LeftButton" and buttontype == "choice" then
 				if learnable or self.active then
-					ShowChoicePopup(self, id, id2, function(chosen)
+					local options = {}
+					for _, optionId in ipairs({ id, id2, id3, id4, id5 }) do
+						if optionId > 0 then options[#options + 1] = optionId end
+					end
+					ShowChoicePopup(self, options, function(chosen)
 						if UnitAffectingCombat("player") then
 							print("|cff00ff00[World]|r |cffff0000You can't change talents while in combat!")
 							return
 						end
 						if IsSpellKnown(chosen) then return end
-						local other = chosen == id and id2 or id
 						if affinitySlot then
 							Stage("affinityLearn", affinitySlot, chosen)
-						elseif IsSpellKnown(other) then
-							Stage("swap", chosen, other)
 						else
-							Stage("learn", chosen)
+							Stage("choice", options, chosen)
 						end
 					end)
 				end
@@ -2823,9 +2879,7 @@ function initialization2()
 				
 			end
 			if buttontype == "choice" then
-				if isActive == false then
-					isActive = IsSpellKnown(id2)
-				end
+				isActive = SlotCost({ id = id, id2 = id2, id3 = id3, id4 = id4, id5 = id5, TalentType = "choice" }) > 0
 			end
 			
 			local check = false
@@ -2906,36 +2960,13 @@ function initialization2()
 --				talentpointsused = firstlimittalents
 --			end
 				for j, riga in ipairs(affinitySlots or customTalentual.talentualSpells[catId]) do
-					if riga.id > 0 and IsSpellKnown(riga.id) and riga.TT == TT then
-						if riga.MinReqTal < MinReqTal then
-							talentpointsused = talentpointsused + 1
-						end
-					elseif riga.id2 > 0 and IsSpellKnown(riga.id2) and riga.TT == TT then
-						if riga.MinReqTal < MinReqTal then
-							if riga.TalentType == "choice" then
-								talentpointsused = talentpointsused + 1
-							else
-								talentpointsused = talentpointsused + 2
-							end
-						end
-					elseif riga.id3 > 0 and IsSpellKnown(riga.id3) and riga.TT == TT then
-						if riga.MinReqTal < MinReqTal then
-							talentpointsused = talentpointsused + 3
-						end
-					elseif riga.id4 > 0 and IsSpellKnown(riga.id4) and riga.TT == TT then
-						if riga.MinReqTal < MinReqTal then
-							talentpointsused = talentpointsused + 4
-						end
-					elseif riga.id5 > 0 and IsSpellKnown(riga.id5) and riga.TT == TT then
-						if riga.MinReqTal < MinReqTal then
-							talentpointsused = talentpointsused + 5
-						end	
+					if riga.TT == TT and riga.MinReqTal < MinReqTal then
+						talentpointsused = talentpointsused + SlotCost(riga)
 					end
-					
 				end
-			end
-			
-			
+							end
+
+
 			if TT == "spec" then
 				talentpointsused = talentpointsused + customTalentual.affinityPoints
 			end
@@ -3460,7 +3491,16 @@ function initialization2()
 --SetPortraitToTexture(iconTexture,icon)
 --SetPortraitToTexture(iconTextureChoice2,iconTexture2)
 
-				if IsSpellKnown(id) then
+				local chosen
+				for _, optionId in ipairs({ id, id2, id3, id4, id5 }) do
+					if optionId > 0 and IsSpellKnown(optionId) then chosen = optionId end
+				end
+				if id3 > 0 then
+					iconTextureChoice2:Hide()
+					iconTextureChoice3:Hide()
+					iconTexture:Show()
+					SetPortraitToTexture(iconTexture, chosen and select(3, GetSpellInfo(chosen)) or "Interface/icons/inv_7xp_inscription_talenttome01")
+				elseif IsSpellKnown(id) then
 					SetPortraitToTexture(iconTexture,icon)
 					iconTexture:Show()
 					iconTextureChoice2:Hide()
