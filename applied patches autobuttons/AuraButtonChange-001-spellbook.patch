@@ -1,0 +1,110 @@
+diff --git a/Server_AuraButtonChange/AuraRedirectClient.lua b/Server_AuraButtonChange/AuraRedirectClient.lua
+index 957d023..a8b3012 100644
+--- a/Server_AuraButtonChange/AuraRedirectClient.lua
++++ b/Server_AuraButtonChange/AuraRedirectClient.lua
+@@ -1,6 +1,11 @@
+ local AIO = AIO or require("AIO")
+ if AIO.AddAddon() then return end
+ 
++-- true  = anche il libro degli incantesimi mostra icona e tooltip dello spell sostitutivo
++-- false = il libro resta intatto (il cast viene comunque rediretto dal server)
++-- Dopo averlo cambiato serve /reload.
++local AuraRedirectSpellbook = true
++
+ -- ═════════════════════════════════════════════════════════════
+ -- Specchio lato client della tabella redirect (stesso pattern di
+ -- CaricheInfoBase in ChargesSystemClient/Server: la tabella è
+@@ -137,6 +142,72 @@ hooksecurefunc(GameTooltip, "SetAction", function(self, slot)
+     end
+ end)
+ 
++-- ─────────────────────────────────────────────────────────────
++-- Libro degli incantesimi (SpellButton1..12 del SpellBookFrame
++-- personalizzato): ogni pulsante tiene l'ID dello spell in .data,
++-- quindi qui non serve cercare lo slot come per le barre.
++-- Il cast e il cooldown sono gia' gestiti dal server.
++-- ─────────────────────────────────────────────────────────────
++local SPELLBOOK_BUTTONS = 12
++
++local function TooltipLibro(self)
++    local entry = self.data and RedirectMap[self.data]
++    if entry and AuraAttiva(entry.AuraID) then
++        GameTooltip:ClearLines()
++        GameTooltip:SetSpellByID(entry.SpellNuova)
++        GameTooltip:AddLine(" ")
++        GameTooltip:AddLine("(sostituisce " .. (GetSpellInfo(self.data) or self.data) .. ")", 0.7, 0.7, 0.7)
++        GameTooltip:Show()
++    end
++end
++
++-- Il libro richiama periodicamente UpdateTooltip (impostato dal suo OnEnter): lo
++-- sostituisco con una versione che ripassa dal nostro tooltip, altrimenti
++-- tornerebbe subito quello dello spell originale.
++local function AggiornaTooltipLibro(self)
++    if SpellButton_OnEnter then SpellButton_OnEnter(self) end
++    TooltipLibro(self)
++    self.UpdateTooltip = AggiornaTooltipLibro
++end
++
++local function AggiornaLibro()
++    if not (SpellBookFrame and SpellBookFrame:IsShown()) then return end
++    for i = 1, SPELLBOOK_BUTTONS do
++        local button = _G["SpellButton" .. i]
++        local icon = _G["SpellButton" .. i .. "IconTexture"]
++        if button and icon then
++            local spellId = button.data
++            local entry = spellId and RedirectMap[spellId]
++            if entry and AuraAttiva(entry.AuraID) then
++                local _, _, iconNuova = GetSpellInfo(entry.SpellNuova)
++                if iconNuova then icon:SetTexture(iconNuova) end
++                button.auraRedirectBookEntry = entry
++            elseif button.auraRedirectBookEntry then
++                local precedente = button.auraRedirectBookEntry
++                button.auraRedirectBookEntry = nil
++                -- se il pulsante mostra ormai un altro spell (cambio pagina) il libro
++                -- ha gia' disegnato l'icona giusta
++                if spellId == precedente.SpellOriginale then
++                    local _, _, iconOriginale = GetSpellInfo(spellId)
++                    if iconOriginale then icon:SetTexture(iconOriginale) end
++                end
++            end
++        end
++    end
++end
++
++if AuraRedirectSpellbook then
++    for i = 1, SPELLBOOK_BUTTONS do
++        local button = _G["SpellButton" .. i]
++        if button then
++            button:HookScript("OnEnter", function(self)
++                TooltipLibro(self)
++                if self.UpdateTooltip then self.UpdateTooltip = AggiornaTooltipLibro end
++            end)
++        end
++    end
++end
++
+ -- ─────────────────────────────────────────────────────────────
+ -- Un SOLO frame, di nostra proprietà, guida l'aggiornamento di
+ -- tutti i pulsanti (non l'OnUpdate dei singoli pulsanti reali:
+@@ -146,6 +217,7 @@ end)
+ -- ─────────────────────────────────────────────────────────────
+ local driver = CreateFrame("Frame")
+ driver:SetScript("OnUpdate", function()
++    if AuraRedirectSpellbook then AggiornaLibro() end
+     for _, frameName in ipairs(ActionButtonFrameNames) do
+         local self = _G[frameName]
+         if self then
+@@ -168,7 +240,11 @@ driver:SetScript("OnUpdate", function()
+                     self.auraRedirectIconRegion:SetTexture(iconNuova)
+                 end
+             else
+-                if self.auraRedirectActiveEntry then
++                -- Ripristino l'icona solo se lo slot contiene ancora lo spell che avevo
++                -- sostituito: se il contenuto e' cambiato (drag, swap, restore della barra)
++                -- Blizzard ha gia' disegnato l'icona giusta e quella vecchia sarebbe sbagliata.
++                local precedente = self.auraRedirectActiveEntry
++                if precedente and spellId == precedente.SpellOriginale then
+                     if self.auraRedirectIconRegion and self.auraRedirectOriginalIcon then
+                         self.auraRedirectIconRegion:SetTexture(self.auraRedirectOriginalIcon)
+                     end

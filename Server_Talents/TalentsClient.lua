@@ -393,7 +393,7 @@ local function Prune()
 						if customTalentual.talentualAllSpells[talentId] and CheckIfTalentIsKnown(talentId) then known = known + 1 end
 					end
 				end
-				if points < slot.MinReqTal or (required > 0 and known < slot.MinReqSpe) then
+				if (slot.TT ~= "free" and points < slot.MinReqTal) or (required > 0 and known < slot.MinReqSpe) then
 					ClearSlot(slot)
 					changed = true
 				end
@@ -406,6 +406,7 @@ local function Prune()
 		local points = 0
 		for _, slot in ipairs(affinityTree) do points = points + Cost(slot) end
 		local a, b, c = prune(affinityTree, "affinity", 0), prune(tree, "class", 0), prune(tree, "spec", points)
+		c = prune(tree, "free", 0) or c
 	until not (a or b or c)
 end
 
@@ -423,7 +424,7 @@ local function CaptureBars()
 	for slot = 1, BAR_SLOTS do
 		local kind, id, subType, spellId = GetActionInfo(slot)
 		local value
-		if kind == "spell" then value = spellId and GetSpellInfo(spellId)
+		if kind == "spell" then value = id and (GetSpellName(id, BOOKTYPE_SPELL)) -- id is the spellbook index
 		elseif kind == "item" then value = id
 		elseif kind == "macro" then value = GetMacroInfo(id)
 		elseif kind == "equipmentset" then value = id
@@ -2142,7 +2143,7 @@ function initialization2()
 		
 		for k, v in pairs(customTalentual.talentualSpells) do
 			for numSpells, spell in pairs(v) do
-				if spell.TT ~= "BS" then
+				if spell.TT ~= "BS" and spell.TT ~= "free" then
 					if spell.spec == ActiveSpec then
 						if IsSpellKnown(spell.id) then
 							if spell.TT == "spec" then
@@ -3569,7 +3570,7 @@ function initialization2()
 						if ClassTalentsRemaining <= 0 then
 							self.overlay:SetDesaturated(true)
 						end						
-					else 
+					elseif TT ~= "free" then
 						if HeroTalentsRemaining <= 0 then
 							self.overlay:SetDesaturated(true)
 						end
@@ -3595,7 +3596,7 @@ function initialization2()
 							if ClassTalentsRemaining <= 0 then
 								self.overlay:SetDesaturated(true)
 							end						
-						else 
+						elseif TT ~= "free" then
 							if HeroTalentsRemaining <= 0 then
 								self.overlay:SetDesaturated(true)
 							end

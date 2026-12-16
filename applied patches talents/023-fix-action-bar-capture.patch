@@ -1,0 +1,13 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 5e901a4..fc7dd67 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -424,7 +424,7 @@ local function CaptureBars()
+ 	for slot = 1, BAR_SLOTS do
+ 		local kind, id, subType, spellId = GetActionInfo(slot)
+ 		local value
+-		if kind == "spell" then value = spellId and GetSpellInfo(spellId)
++		if kind == "spell" then value = id and (GetSpellName(id, BOOKTYPE_SPELL)) -- id is the spellbook index
+ 		elseif kind == "item" then value = id
+ 		elseif kind == "macro" then value = GetMacroInfo(id)
+ 		elseif kind == "equipmentset" then value = id

@@ -211,6 +211,8 @@ local function pruneTrees(player, class, spec)
     local tree = specTree(class, spec)
     local talents = talentSpells()
     local byGate = function(a, b) return a.MinReqTal < b.MinReqTal end
+    affinity = { unpack(affinity) }
+    tree = { unpack(tree) }
     table.sort(affinity, byGate)
     table.sort(tree, byGate)
 
@@ -229,6 +231,7 @@ local function pruneTrees(player, class, spec)
         changed = false
         prune(affinity, "affinity", 0)
         prune(tree, "spec", spentPoints(player, affinity, "affinity"))
+        prune(tree, "free", math.huge) -- only level and prerequisites apply
     end
 end
 
@@ -958,7 +961,7 @@ local function checkAndApply(player, spells, sockets)
                 if (s.TalentType == "rank" or s.TalentType == "choice") and picked > 1 then
                     return "Two options of one talent are selected."
                 end
-                if not requirementsMet(planned, s, list, s.TT == "spec" and affinityPoints or 0, talents) then
+                if not requirementsMet(planned, s, list, (s.TT == "spec" and affinityPoints) or (s.TT == "free" and s.MinReqTal) or 0, talents) then
                     return "A talent doesn't meet its requirements."
                 end
             end
@@ -1031,6 +1034,233 @@ function talentHandler.DeleteLoadout(player, slot)
     CharDBQuery(string.format("DELETE FROM aa_character_loadouts WHERE guid = %d AND Specialization = %d AND Slot = %d", player:GetGUIDLow(), spec, slot))
     sendLoadouts(player)
 end
+
+-- Cache and content checker -----------------------------------------------------------------
+-- Talent data is read from the database once and then kept in memory. After editing the tables,
+-- run ".talentscache reload" (or ".reload ale") so the server picks the changes up.
+local cache = {}
+
+local function cached(key, build)
+    local value = cache[key]
+    if value == nil then
+        value = build()
+        cache[key] = value
+    end
+    return value
+end
+
+do
+    local read = { getSpecSpells = getSpecSpells, specTree = specTree, affinityTree = affinityTree,
+        pointPool = pointPool, talentSpells = talentSpells, getAffinities = getAffinities,
+        getGlyphs = getGlyphs, socketCounts = socketCounts }
+    getSpecSpells = function(class) return cached("tabs:"..class, function() return read.getSpecSpells(class) end) end
+    specTree = function(class, spec) return cached("tree:"..class..":"..spec, function() return read.specTree(class, spec) end) end
+    affinityTree = function(class, spec, id)
+        if not id then return {} end
+        return cached("aff:"..class..":"..spec..":"..id, function() return read.affinityTree(class, spec, id) end)
+    end
+    pointPool = function(class, level, kind) return cached("pool:"..class..":"..level..":"..kind, function() return read.pointPool(class, level, kind) end) end
+    talentSpells = function() return cached("talents", read.talentSpells) end
+    getAffinities = function(class) return cached("affinities:"..class, function() return read.getAffinities(class) end) end
+    socketCounts = function(class, level) return cached("sockets:"..class..":"..level, function() return read.socketCounts(class, level) end) end
+    getGlyphs = function(class)
+        local both = cached("glyphs:"..class, function()
+            local list, bySpell = read.getGlyphs(class)
+            return { list, bySpell }
+        end)
+        return both[1], both[2]
+    end
+    -- the marker spells come from the cached affinity list instead of a query per call
+    activeAffinity = function(player, class)
+        for _, affinity in ipairs(getAffinities(class)) do
+            if player:HasSpell(affinity.spell) then return affinity.id end
+        end
+        return nil
+    end
+end
+
+local VALID_ARROWS = "'0','N','NN','NE','NNEE','NNE','NEE','E','EE','SE','SSEE','SSE','SEE','S','SS','SW','SSWW','SSW','SWW','W','WW','NW','NNWW','NNW','NWW'"
+
+-- Returns a list of { severity, text }. Reads the database directly, never the cache.
+local function checkContent()
+    local found = {}
+    local function report(severity, text) found[#found + 1] = { severity, text } end
+    local function each(sql, handler)
+        local q = CharDBQuery(sql)
+        if q then
+            repeat handler(q) until not q:NextRow()
+        end
+    end
+
+    each("SELECT ID FROM aa_talents WHERE Class IS NULL OR Class = ''", function(q)
+        report("ERROR", "talent "..q:GetInt32(0).." has no Class, so the server refuses its spells")
+    end)
+    each("SELECT ID, Talent_Type FROM aa_talents WHERE Talent_Type IN ('choice','rank') AND (SpellRank1 > 0) + (SpellRank2 > 0) + (SpellRank3 > 0) + (SpellRank4 > 0) + (SpellRank5 > 0) < 2", function(q)
+        report("ERROR", "talent "..q:GetInt32(0).." is a "..q:GetString(1).." talent with fewer than two spells")
+    end)
+
+    for _, t in ipairs({ { "aa_talent_slot", "IDSpec" }, { "aa_affinity_talent_slot", "IDAffinity" } }) do
+        local slots, owner = t[1], t[2]
+        each(string.format("SELECT s.ID FROM %s s LEFT JOIN aa_talents t ON t.ID = s.IDTalent WHERE t.ID IS NULL", slots), function(q)
+            report("ERROR", slots.." slot "..q:GetInt32(0).." points at a talent that doesn't exist")
+        end)
+        each(string.format("SELECT %s, `row`, `column`, COUNT(*) FROM %s GROUP BY %s, `row`, `column` HAVING COUNT(*) > 1", owner, slots, owner), function(q)
+            report("ERROR", slots..": "..q:GetInt32(3).." talents share row "..q:GetInt32(1)..", column "..q:GetInt32(2).." ("..owner.." "..q:GetInt32(0)..")")
+        end)
+        for i = 1, 9 do
+            each(string.format("SELECT ID, Arrow%d FROM %s WHERE Arrow%d NOT IN (%s)", i, slots, i, VALID_ARROWS), function(q)
+                report("ERROR", slots.." slot "..q:GetInt32(0)..": Arrow"..i.." '"..q:GetString(1).."' is not a valid arrow")
+            end)
+            each(string.format("SELECT s.ID FROM %s s LEFT JOIN aa_talents t ON t.ID = s.Requiredspell%d WHERE s.Requiredspell%d > 0 AND t.ID IS NULL", slots, i, i), function(q)
+                report("ERROR", slots.." slot "..q:GetInt32(0)..": Requiredspell"..i.." isn't a talent ID that exists")
+            end)
+            each(string.format("SELECT s.ID FROM %s s WHERE s.Requiredspell%d > 0 AND NOT EXISTS (SELECT 1 FROM %s p WHERE p.%s = s.%s AND p.IDTalent = s.Requiredspell%d)", slots, i, slots, owner, owner, i), function(q)
+                report("WARN", slots.." slot "..q:GetInt32(0)..": prerequisite "..i.." isn't placed in the same tree")
+            end)
+        end
+        each(string.format("SELECT ID FROM %s WHERE (Requiredspell1 > 0 OR Requiredspell2 > 0 OR Requiredspell3 > 0 OR Requiredspell4 > 0 OR Requiredspell5 > 0 OR Requiredspell6 > 0 OR Requiredspell7 > 0 OR Requiredspell8 > 0 OR Requiredspell9 > 0) AND MinimumSpecificRequired = 0", slots), function(q)
+            report("ERROR", slots.." slot "..q:GetInt32(0)..": has prerequisites but MinimumSpecificRequired is 0, so they are ignored")
+        end)
+    end
+    each("SELECT ID, Specialization_Type FROM aa_talent_slot WHERE Specialization_Type NOT IN ('class','spec','BS','free')", function(q)
+        report("ERROR", "aa_talent_slot slot "..q:GetInt32(0).." has an unknown Specialization_Type '"..q:GetString(1).."' (use class, spec, BS or free)")
+    end)
+    each("SELECT ID, `row`, `column` FROM aa_affinity_talent_slot WHERE `column` < 10 OR `column` > 14 OR `row` > 6", function(q)
+        report("WARN", "affinity slot "..q:GetInt32(0).." (row "..q:GetInt32(1)..", column "..q:GetInt32(2)..") is outside columns 10-14, rows 0-6")
+    end)
+    each("SELECT ID, `row` FROM aa_talent_slot WHERE `row` > 9", function(q)
+        report("WARN", "talent slot "..q:GetInt32(0).." is on row "..q:GetInt32(1)..", below the glyph sockets' space (rows 0-9)")
+    end)
+
+    -- specializations
+    each("SELECT t.Class, t.Id FROM aaa_custom_spell_tab t LEFT JOIN aa_specialization s ON s.Class = t.Class AND s.Specialization = t.Id WHERE s.ID IS NULL", function(q)
+        report("ERROR", q:GetString(0).." specialization "..q:GetInt32(1).." has no aa_specialization row, so its trees stay empty")
+    end)
+    each("SELECT Class, Id FROM aaa_custom_spell_tab WHERE SpecSpell = 0", function(q)
+        report("ERROR", q:GetString(0).." specialization "..q:GetInt32(1).." has no SpecSpell, so it can never be active")
+    end)
+    each("SELECT Class FROM aaa_custom_spell_tab GROUP BY Class HAVING MIN(Id) <> 1 OR MAX(Id) <> COUNT(*) OR COUNT(*) > 10", function(q)
+        report("ERROR", q:GetString(0).." specialization ids must run 1, 2, 3... with no gaps and at most 10")
+    end)
+    each("SELECT DISTINCT t.Class FROM aaa_custom_spell_tab t LEFT JOIN aa_talent_points p ON p.Class = t.Class WHERE p.Class IS NULL", function(q)
+        report("ERROR", q:GetString(0).." has no rows in aa_talent_points: its players get no talent points")
+    end)
+    each("SELECT x.IDAffinity, x.Specialization FROM aa_affinity_spec x JOIN aa_affinity a ON a.ID = x.IDAffinity LEFT JOIN aaa_custom_spell_tab t ON t.Class = a.Class AND t.Id = x.Specialization WHERE t.Id IS NULL", function(q)
+        report("WARN", "aa_affinity_spec: affinity "..q:GetInt32(0).." lists specialization "..q:GetInt32(1).." which doesn't exist")
+    end)
+    each("SELECT ID FROM aa_glyph WHERE Type NOT IN (1, 2, 3)", function(q)
+        report("ERROR", "glyph "..q:GetInt32(0).." has an invalid Type (1 prime, 2 major, 3 minor)")
+    end)
+    each("SELECT x.IDGlyph, x.Specialization FROM aa_glyph_spec x JOIN aa_glyph g ON g.ID = x.IDGlyph LEFT JOIN aaa_custom_spell_tab t ON t.Class = g.Class AND t.Id = x.Specialization WHERE t.Id IS NULL", function(q)
+        report("WARN", "aa_glyph_spec: glyph "..q:GetInt32(0).." lists specialization "..q:GetInt32(1).." which doesn't exist")
+    end)
+
+    -- one spell, one role: spells shared between trees, glyphs and markers
+    local used = {}
+    local function claim(class, spec, spell, label)
+        if spell <= 0 then return end
+        local key = class:upper()..":"..spec..":"..spell
+        if used[key] and used[key] ~= label then
+            report("ERROR", class.." specialization "..spec..": spell "..spell.." is used by both "..used[key].." and "..label)
+        end
+        used[key] = used[key] or label
+    end
+    local specSpells = {}
+    each("SELECT Class, Id, SpecSpell FROM aaa_custom_spell_tab", function(q)
+        specSpells[q:GetString(0):upper()..":"..q:GetInt32(1)] = q:GetInt32(2)
+    end)
+    each("SELECT * FROM aa_vista_talent_slots", function(q)
+        local class, spec = q:GetString(0), q:GetInt32(1)
+        for i = 1, 5 do
+            local spell = q:GetInt32(1 + i)
+            if not (q:GetString(8) == "BS" and spell == specSpells[class:upper()..":"..spec]) then
+                claim(class, spec, spell, "a "..q:GetString(8).." talent (row "..q:GetInt32(9)..", column "..q:GetInt32(10)..")")
+            end
+        end
+    end)
+    each("SELECT * FROM aa_vista_affinity_slots_by_spec", function(q)
+        local class, spec, id = q:GetString(0), q:GetInt32(33), q:GetInt32(1)
+        for i = 1, 5 do
+            local spell = q:GetInt32(1 + i)
+            local key = class:upper()..":"..spec..":"..spell
+            if spell > 0 and used[key] then
+                report("ERROR", class.." specialization "..spec..": spell "..spell.." is in affinity "..id.." and also used by "..used[key])
+            end
+        end
+    end)
+    each("SELECT Class, SpellID FROM aa_glyph", function(q)
+        local class, spell = q:GetString(0), q:GetInt32(1)
+        for key, label in pairs(used) do
+            if key:match("^"..class:upper()..":%d+:"..spell.."$") then
+                report("ERROR", class.." glyph spell "..spell.." is also used by "..label)
+                break
+            end
+        end
+    end)
+    each("SELECT a.Class, a.Name, a.AffinitySpell FROM aa_affinity a", function(q)
+        local class, spell = q:GetString(0), q:GetInt32(2)
+        for key, label in pairs(used) do
+            if key:match("^"..class:upper()..":%d+:"..spell.."$") then
+                report("ERROR", "affinity '"..q:GetString(1).."': its marker spell "..spell.." is also used by "..label)
+                break
+            end
+        end
+    end)
+
+    -- spells that don't exist
+    local seen = {}
+    local function exists(spell, where)
+        if spell <= 0 or seen[spell] then return end
+        seen[spell] = true
+        local ok, info = pcall(GetSpellInfo, spell)
+        if ok and not info then report("ERROR", "spell "..spell.." ("..where..") doesn't exist on the server") end
+    end
+    each("SELECT ID, SpellRank1, SpellRank2, SpellRank3, SpellRank4, SpellRank5 FROM aa_talents", function(q)
+        for i = 1, 5 do exists(q:GetInt32(i), "talent "..q:GetInt32(0)) end
+    end)
+    each("SELECT Class, Id, SpecSpell FROM aaa_custom_spell_tab", function(q) exists(q:GetInt32(2), q:GetString(0).." specialization "..q:GetInt32(1)) end)
+    each("SELECT Name, AffinitySpell, Spell1, Spell2, Spell3 FROM aa_affinity", function(q)
+        for i = 1, 4 do exists(q:GetInt32(i), "affinity "..q:GetString(0)) end
+    end)
+    each("SELECT ID, SpellID FROM aa_glyph", function(q) exists(q:GetInt32(1), "glyph "..q:GetInt32(0)) end)
+    return found
+end
+
+local function printReport(player)
+    local found = checkContent()
+    local errors = 0
+    for _, entry in ipairs(found) do
+        if entry[1] == "ERROR" then errors = errors + 1 end
+        print("[Eluna Talents] "..entry[1]..": "..entry[2])
+    end
+    local summary = string.format("Talent content check: %d problem(s), %d of them errors.", #found, errors)
+    print("[Eluna Talents] "..summary)
+    if player then
+        for i = 1, math.min(#found, 20) do
+            player:SendBroadcastMessage("|cff00ff00[Talents]|r "..found[i][1]..": "..found[i][2])
+        end
+        if #found > 20 then player:SendBroadcastMessage("|cff00ff00[Talents]|r ... and "..(#found - 20).." more in the server log.") end
+        player:SendBroadcastMessage("|cff00ff00[Talents]|r "..summary)
+    end
+end
+
+-- ".talentscheck" lists problems in the data; ".talentscache reload" re-reads the tables.
+RegisterPlayerEvent(42, function(_, player, command)
+    if player and player:GetGMRank() < 2 then return end
+    local text = command:lower():gsub("^%.", "")
+    if text == "talentscheck" then
+        printReport(player)
+        return false
+    elseif text == "talentscache reload" then
+        cache = {}
+        local message = "Talent data cache cleared; it reloads on next use."
+        print("[Eluna Talents] "..message)
+        if player then player:SendBroadcastMessage("|cff00ff00[Talents]|r "..message) end
+        return false
+    end
+end)
+
+RegisterServerEvent(33, function() printReport(nil) end) -- once at startup
 
 local function showWindowPls(event, player, command)
     if (command == "rc") then

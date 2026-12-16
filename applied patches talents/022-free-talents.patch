@@ -1,0 +1,79 @@
+diff --git a/Server_Talents/TalentsClient.lua b/Server_Talents/TalentsClient.lua
+index 67ccb24..5e901a4 100644
+--- a/Server_Talents/TalentsClient.lua
++++ b/Server_Talents/TalentsClient.lua
+@@ -393,7 +393,7 @@ local function Prune()
+ 						if customTalentual.talentualAllSpells[talentId] and CheckIfTalentIsKnown(talentId) then known = known + 1 end
+ 					end
+ 				end
+-				if points < slot.MinReqTal or (required > 0 and known < slot.MinReqSpe) then
++				if (slot.TT ~= "free" and points < slot.MinReqTal) or (required > 0 and known < slot.MinReqSpe) then
+ 					ClearSlot(slot)
+ 					changed = true
+ 				end
+@@ -406,6 +406,7 @@ local function Prune()
+ 		local points = 0
+ 		for _, slot in ipairs(affinityTree) do points = points + Cost(slot) end
+ 		local a, b, c = prune(affinityTree, "affinity", 0), prune(tree, "class", 0), prune(tree, "spec", points)
++		c = prune(tree, "free", 0) or c
+ 	until not (a or b or c)
+ end
+ 
+@@ -2145,7 +2146,7 @@ function initialization2()
+ 		
+ 		for k, v in pairs(customTalentual.talentualSpells) do
+ 			for numSpells, spell in pairs(v) do
+-				if spell.TT ~= "BS" then
++				if spell.TT ~= "BS" and spell.TT ~= "free" then
+ 					if spell.spec == ActiveSpec then
+ 						if IsSpellKnown(spell.id) then
+ 							if spell.TT == "spec" then
+@@ -3572,7 +3573,7 @@ function initialization2()
+ 						if ClassTalentsRemaining <= 0 then
+ 							self.overlay:SetDesaturated(true)
+ 						end						
+-					else 
++					elseif TT ~= "free" then
+ 						if HeroTalentsRemaining <= 0 then
+ 							self.overlay:SetDesaturated(true)
+ 						end
+@@ -3598,7 +3599,7 @@ function initialization2()
+ 							if ClassTalentsRemaining <= 0 then
+ 								self.overlay:SetDesaturated(true)
+ 							end						
+-						else 
++						elseif TT ~= "free" then
+ 							if HeroTalentsRemaining <= 0 then
+ 								self.overlay:SetDesaturated(true)
+ 							end
+diff --git a/Server_Talents/talentsServer.lua b/Server_Talents/talentsServer.lua
+index af39110..dabbca0 100644
+--- a/Server_Talents/talentsServer.lua
++++ b/Server_Talents/talentsServer.lua
+@@ -231,6 +231,7 @@ local function pruneTrees(player, class, spec)
+         changed = false
+         prune(affinity, "affinity", 0)
+         prune(tree, "spec", spentPoints(player, affinity, "affinity"))
++        prune(tree, "free", math.huge) -- only level and prerequisites apply
+     end
+ end
+ 
+@@ -960,7 +961,7 @@ local function checkAndApply(player, spells, sockets)
+                 if (s.TalentType == "rank" or s.TalentType == "choice") and picked > 1 then
+                     return "Two options of one talent are selected."
+                 end
+-                if not requirementsMet(planned, s, list, s.TT == "spec" and affinityPoints or 0, talents) then
++                if not requirementsMet(planned, s, list, (s.TT == "spec" and affinityPoints) or (s.TT == "free" and s.MinReqTal) or 0, talents) then
+                     return "A talent doesn't meet its requirements."
+                 end
+             end
+@@ -1121,6 +1122,9 @@ local function checkContent()
+             report("ERROR", slots.." slot "..q:GetInt32(0)..": has prerequisites but MinimumSpecificRequired is 0, so they are ignored")
+         end)
+     end
++    each("SELECT ID, Specialization_Type FROM aa_talent_slot WHERE Specialization_Type NOT IN ('class','spec','BS','free')", function(q)
++        report("ERROR", "aa_talent_slot slot "..q:GetInt32(0).." has an unknown Specialization_Type '"..q:GetString(1).."' (use class, spec, BS or free)")
++    end)
+     each("SELECT ID, `row`, `column` FROM aa_affinity_talent_slot WHERE `column` < 10 OR `column` > 14 OR `row` > 6", function(q)
+         report("WARN", "affinity slot "..q:GetInt32(0).." (row "..q:GetInt32(1)..", column "..q:GetInt32(2)..") is outside columns 10-14, rows 0-6")
+     end)
