@@ -205,6 +205,17 @@ customTalentual.talentualAllSpells = customTalentual.talentualAllSpells or {}
 -------------------------------
 -- While changes are pending, "IsSpellKnown" answers from the planned build for talent spells,
 -- so the whole window (ranks, gates, points, affinity) previews it without other changes.
+-- Layer of the whole talent window (every frame inside it inherits it). If other parts of
+-- your UI still cover the window, raise it: MEDIUM < HIGH < DIALOG < FULLSCREEN < FULLSCREEN_DIALOG.
+local WINDOW_STRATA = "DIALOG"
+local STRATA_ABOVE = { MEDIUM = "HIGH", HIGH = "DIALOG", DIALOG = "FULLSCREEN", FULLSCREEN = "FULLSCREEN_DIALOG", FULLSCREEN_DIALOG = "TOOLTIP" }
+local OVERLAY_STRATA = STRATA_ABOVE[WINDOW_STRATA] -- popups and pickers that must sit over the window
+-- confirmation dialogs belong to the game, so they have to be lifted above the window as well
+for i = 1, 4 do
+	local dialog = _G["StaticPopup"..i]
+	if dialog then dialog:SetFrameStrata("FULLSCREEN_DIALOG") end
+end
+
 local RealIsSpellKnown = IsSpellKnown
 local staged, managed, history, pendingBars, lastStage, needsPrune = nil, {}, {}, nil, nil, false
 local glyphs, glyphSockets = {}, {} -- class glyphs, and spell -> socket as learned
@@ -589,7 +600,8 @@ local function CreateBuildUI(mainFrame, categoryList)
 	local bar = CreateFrame("Frame", nil, mainFrame)
 	bar:SetSize(700*scale, 32*scale)
 	bar:SetPoint("BOTTOM", mainFrame, "BOTTOM", 0, 20*scale)
-	bar:SetFrameStrata("HIGH")
+	bar:SetFrameStrata(WINDOW_STRATA)
+	bar:SetFrameLevel(mainFrame:GetFrameLevel() + 60)
 	local apply, undo, discard = button(bar, "Apply", 140), button(bar, "Undo", 100), button(bar, "Discard", 100)
 	local save, load = button(bar, "Save loadout", 160), button(bar, "Loadouts", 140)
 	local x = 0
@@ -601,7 +613,7 @@ local function CreateBuildUI(mainFrame, categoryList)
 	local window = CreateFrame("Frame", "TalentualLoadoutWindow", mainFrame)
 	window:SetSize(420*scale, 460*scale)
 	window:SetPoint("BOTTOM", bar, "TOP", 0, 10*scale)
-	window:SetFrameStrata("DIALOG")
+	window:SetFrameStrata(OVERLAY_STRATA)
 	window:EnableMouse(true)
 	window:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
 		edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16,
@@ -817,7 +829,8 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 	local panel = CreateFrame("Frame", nil, mainFrame)
 	panel:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 10*scale, -30*scale)
 	panel:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -10*scale, 70*scale)
-	panel:SetFrameStrata("HIGH")
+	panel:SetFrameStrata(WINDOW_STRATA)
+	panel:SetFrameLevel(mainFrame:GetFrameLevel() + 100) -- over every talent button
 	panel:EnableMouse(true)
 	panel:Hide()
 	local shade = panel:CreateTexture(nil, "BACKGROUND")
@@ -1021,18 +1034,18 @@ local function CreateAffinityUI(mainFrame, categoryList, itemList)
 
 	-- Header button at the top centre, above the space reserved for the affinity tree.
 	local button = CreateFrame("Button", nil, mainFrame)
-	button:SetSize(110*scale, 110*scale)
-	button:SetPoint("TOP", mainFrame, "TOP", 0, -40*scale)
+	button:SetSize(55*scale, 55*scale)
+	button:SetPoint("TOP", mainFrame, "TOP", 0, -55*scale)
 	button:Hide()
 	local buttonIcon = button:CreateTexture(nil, "ARTWORK")
 	buttonIcon:SetAllPoints(button)
 	-- circular frame, same art and proportions as the passive talents
 	local ring = button:CreateTexture(nil, "OVERLAY")
-	ring:SetSize(130*scale, 130*scale)
+	ring:SetSize(65*scale, 65*scale)
 	ring:SetPoint("CENTER", button, "CENTER", 0, 0)
 	local label = button:CreateFontString(nil, "OVERLAY")
 	label:SetFont(font, 18*scale, "OUTLINE")
-	label:SetPoint("TOP", button, "BOTTOM", 0, -12*scale)
+	label:SetPoint("BOTTOM", button, "TOP", 0, 12*scale)
 
 	local function RequiredLevel()
 		local lowest
@@ -1135,7 +1148,7 @@ local choicePopup
 
 local function CreateChoicePopup()
 	local popup = CreateFrame("Frame", "TalentualChoicePopup", customTalentualFrame)
-	popup:SetFrameStrata("DIALOG")
+	popup:SetFrameStrata(OVERLAY_STRATA)
 	popup:SetClampedToScreen(true)
 	popup:EnableMouse(true)
 	popup:SetBackdrop({
@@ -1290,7 +1303,7 @@ local function CreateGlyphUI(mainFrame, categoryList)
 	-- one picker, reused by every socket; it opens upwards
 	local picker = CreateFrame("Frame", "TalentualGlyphPicker", mainFrame)
 	picker:SetSize(300*scale, 340*scale)
-	picker:SetFrameStrata("DIALOG")
+	picker:SetFrameStrata(OVERLAY_STRATA)
 	picker:SetClampedToScreen(true)
 	picker:EnableMouse(true)
 	picker:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
@@ -1575,6 +1588,7 @@ function initialization2()
 	--setto il main frame della finestra
 
 	local mainFrame = CreateFrame("Frame", "customTalentualFrame", UIParent)
+	mainFrame:SetFrameStrata(WINDOW_STRATA) -- above the action bars; its children inherit this
 	--local mainFrame = _G["customTalentualFrame"]
 	table.insert(UISpecialFrames, "customTalentualFrame")
 	mainFrame:SetSize(XSize*TotalUIScaling, YSize*TotalUIScaling)
