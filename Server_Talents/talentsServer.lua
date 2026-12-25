@@ -73,8 +73,11 @@ local function readSlots(sql)
     return slots
 end
 
+-- The core (class) talents are stored once, as specialization 0, and shared by every spec.
 local function specTree(class, spec)
-    return readSlots(string.format("SELECT * FROM aa_vista_talent_slots WHERE Class = '%s' AND Specialization = %d", class, spec))
+    local slots = readSlots(string.format("SELECT * FROM aa_vista_talent_slots WHERE Class = '%s' AND Specialization IN (0, %d)", class, spec))
+    for _, s in ipairs(slots) do s.spec = spec end
+    return slots
 end
 
 local function affinityTree(class, spec, affinityId)
@@ -448,7 +451,17 @@ function talentHandler.LoadTalents(player)
 				MinReqSpe = queryspells:GetInt32(31), 
 				class = queryspells:GetString(0)
 				}
-AIO.Handle(player, "TALENT_CLIENT", "InitializeTalents",Talents,position)
+-- the core tree (specialization 0) is sent once for every specialization of the class
+			local positions = { position }
+			if position == 0 then
+				positions = {}
+				for spec in pairs(getSpecSpells(characterClass)) do positions[#positions + 1] = spec end
+				table.sort(positions)
+			end
+			for _, spec in ipairs(positions) do
+				Talents.spec = spec
+				AIO.Handle(player, "TALENT_CLIENT", "InitializeTalents", Talents, spec)
+			end
 		until not queryspells:NextRow() 
 --		AIO.Handle(player, "TALENT_CLIENT", "InitializeTalents",Talents,position)		
 		print("[Eluna Talents]: Talents sent to client")
@@ -1132,6 +1145,14 @@ local function checkContent()
         report("WARN", "talent slot "..q:GetInt32(0).." is on row "..q:GetInt32(1)..", below the glyph sockets' space (rows 0-9)")
     end)
 
+    -- core tree (specialization 0)
+    each("SELECT DISTINCT sp.Class FROM aa_talent_slot s JOIN aa_specialization sp ON sp.ID = s.IDSpec WHERE sp.Specialization > 0 AND s.Specialization_Type = 'class'", function(q)
+        report("WARN", q:GetString(0).." still has class talents stored per specialization; move them to the core tree (core_tree.sql)")
+    end)
+    each("SELECT a.`row`, a.`column`, sa.Class FROM aa_talent_slot a JOIN aa_specialization sa ON sa.ID = a.IDSpec AND sa.Specialization = 0 JOIN aa_specialization sb ON sb.Class = sa.Class AND sb.Specialization > 0 JOIN aa_talent_slot b ON b.IDSpec = sb.ID AND b.`row` = a.`row` AND b.`column` = a.`column`", function(q)
+        report("ERROR", q:GetString(2).." core tree and a specialization both use row "..q:GetInt32(0)..", column "..q:GetInt32(1))
+    end)
+
     -- specializations
     each("SELECT t.Class, t.Id FROM aaa_custom_spell_tab t LEFT JOIN aa_specialization s ON s.Class = t.Class AND s.Specialization = t.Id WHERE s.ID IS NULL", function(q)
         report("ERROR", q:GetString(0).." specialization "..q:GetInt32(1).." has no aa_specialization row, so its trees stay empty")
@@ -1165,16 +1186,22 @@ local function checkContent()
         end
         used[key] = used[key] or label
     end
-    local specSpells = {}
+    local specSpells, specsOf = {}, {}
     each("SELECT Class, Id, SpecSpell FROM aaa_custom_spell_tab", function(q)
-        specSpells[q:GetString(0):upper()..":"..q:GetInt32(1)] = q:GetInt32(2)
+        local class = q:GetString(0):upper()
+        specSpells[class..":"..q:GetInt32(1)] = q:GetInt32(2)
+        specsOf[class] = specsOf[class] or {}
+        table.insert(specsOf[class], q:GetInt32(1))
     end)
     each("SELECT * FROM aa_vista_talent_slots", function(q)
         local class, spec = q:GetString(0), q:GetInt32(1)
-        for i = 1, 5 do
-            local spell = q:GetInt32(1 + i)
-            if not (q:GetString(8) == "BS" and spell == specSpells[class:upper()..":"..spec]) then
-                claim(class, spec, spell, "a "..q:GetString(8).." talent (row "..q:GetInt32(9)..", column "..q:GetInt32(10)..")")
+        local specs = spec == 0 and (specsOf[class:upper()] or {}) or { spec } -- core tree: every spec
+        for _, owner in ipairs(specs) do
+            for i = 1, 5 do
+                local spell = q:GetInt32(1 + i)
+                if not (q:GetString(8) == "BS" and spell == specSpells[class:upper()..":"..owner]) then
+                    claim(class, owner, spell, "a "..q:GetString(8).." talent (row "..q:GetInt32(9)..", column "..q:GetInt32(10)..")")
+                end
             end
         end
     end)
